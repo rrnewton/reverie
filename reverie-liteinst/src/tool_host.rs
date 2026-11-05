@@ -296,28 +296,28 @@ fn validated_straddler_staleness() -> io::Result<Option<liteinst2::patcher::Stal
     crate::straddler::straddler_staleness_from_env_value(value.map(std::ffi::OsStr::from_bytes))
 }
 
-/// The prepare entries' straddler gate, run while the caller still
-/// owns the admitted client (and, for successors, the boxed consumer):
-/// a malformed value is reported by name on the protected output
-/// socket and taken to the fixed terminal gate, so generic owned
-/// teardown never runs ahead of terminal abandonment and the refusal
-/// is never the silent post-adoption parse. On the mapped route the
-/// prelude's gate adoption has already happened; this still precedes
-/// the local fatal guard and authenticated control publication.
+/// The straddler budget validated before any private prepare entry
+/// takes ownership. Only [`validate_straddler_selector`] constructs
+/// one, so reaching a prepare entry proves the parse already passed.
 #[cfg(feature = "exec-private-init")]
-fn straddler_staleness_or_terminal() -> Option<liteinst2::patcher::StalenessBudget> {
-    match validated_straddler_staleness() {
-        Ok(staleness) => staleness,
-        Err(_) => unsafe {
-            // SAFETY: prepare entries run on the private Tool stack
-            // under the inherited fixed gate with the protected output
-            // owner retained and no guest code having run.
-            reverie_inguest::guest::exec_private::report_native_terminal_reason(
-                "invalid REVERIE_LITEINST_STRADDLER_STALENESS_TICKS selector",
-            );
-            reverie_inguest::guest::exec_private::initialization_failed(core::ptr::null_mut())
-        },
-    }
+pub struct ValidatedStraddlerStaleness {
+    budget: Option<liteinst2::patcher::StalenessBudget>,
+}
+
+/// Validate `REVERIE_LITEINST_STRADDLER_STALENESS_TICKS` and capture
+/// its budget for a private prepare entry.
+///
+/// Call this FIRST in the private initialization sequence, before
+/// redeeming or constructing the admitted client, configuration,
+/// stream or successor consumer. A malformed value then returns as a
+/// plain named error while the caller still owns nothing admitted,
+/// instead of failing after gate adoption where only the silent
+/// terminal path remains.
+#[cfg(feature = "exec-private-init")]
+pub fn validate_straddler_selector() -> io::Result<ValidatedStraddlerStaleness> {
+    Ok(ValidatedStraddlerStaleness {
+        budget: validated_straddler_staleness()?,
+    })
 }
 
 /// Authenticated client and one native control prepared before Detcore setup.
@@ -356,14 +356,18 @@ impl InstalledInitialImage {
 /// The consumed client must have redeemed the launching coordinator's one-use
 /// authorization for this exact watched image/filter lineage. Native control,
 /// private loader and mapping provenance must satisfy
-/// `publish_authenticated_control`. No guest code may have run. The Tool's
+/// `publish_authenticated_control`. Obtain `straddler` from
+/// [`validate_straddler_selector`] before redeeming the client, so a
+/// malformed selector refuses while the caller owns nothing admitted.
+/// No guest code may have run. The Tool's
 /// config must not require RCB time, preemption, threads, forks or exec yet.
 #[cfg(feature = "exec-private-init")]
 pub unsafe fn prepare_tool_initial_image<T: Tool>(
+    straddler: ValidatedStraddlerStaleness,
     client: reverie_rpc_transport::InitialImageClient<T::GlobalState, GuestRpcStream>,
     native: *mut reverie_inguest::guest::exec_private::NativeControl,
 ) -> io::Result<PreparedInitialImage<T>> {
-    let straddler_staleness = straddler_staleness_or_terminal();
+    let straddler_staleness = straddler.budget;
     let fatal = unsafe { reverie_inguest::guest::exec_private::InitialImageAbortGuard::arm() };
     let control =
         unsafe { reverie_inguest::guest::exec_private::publish_authenticated_control(native)? };
@@ -387,10 +391,11 @@ pub unsafe fn prepare_tool_initial_image<T: Tool>(
 /// has not run; all errors remain terminal under the original retained owner.
 #[cfg(all(feature = "loader-private-runtime", target_env = "musl"))]
 pub unsafe fn prepare_tool_mapped_initial_image<T: Tool>(
+    straddler: ValidatedStraddlerStaleness,
     client: reverie_rpc_transport::InitialImageClient<T::GlobalState, GuestRpcStream>,
     mapped: reverie_inguest::guest::exec_private::mapped_initial::MappedToolPrelude,
 ) -> io::Result<PreparedInitialImage<T>> {
-    let straddler_staleness = straddler_staleness_or_terminal();
+    let straddler_staleness = straddler.budget;
     let fatal = unsafe { reverie_inguest::guest::exec_private::InitialImageAbortGuard::arm() };
     // SAFETY: actual admitted client and physical producer contract above.
     let control = unsafe { mapped.publish_authenticated()? };
@@ -600,14 +605,17 @@ fn check_successor_binding(
 /// terminal gate, private loader/Tool FS/control extents and fresh allocator
 /// must already be authenticated; no guest code may have run. The consumer
 /// must uphold every unsafe trait contract. Errors or abandonment are terminal.
+/// Obtain `straddler` from [`validate_straddler_selector`] before
+/// constructing the client or consumer it is passed beside.
 #[cfg(feature = "exec-native-injection")]
 pub unsafe fn prepare_tool_successor_image<T: Tool + 'static>(
+    straddler: ValidatedStraddlerStaleness,
     client: reverie_rpc_transport::SuccessorClient<T::GlobalState, GuestRpcStream>,
     native: *mut reverie_inguest::guest::exec_private::NativeControl,
     binding: reverie_inguest::guest::exec_private::SuccessorBinding,
     mut consumer: Box<dyn NativeSuccessorConsumer<T>>,
 ) -> io::Result<PreparedSuccessorImage<T>> {
-    let straddler_staleness = straddler_staleness_or_terminal();
+    let straddler_staleness = straddler.budget;
     let fatal = SuccessorAbortGuard { active: true };
     let _private_allocations = reverie_inguest::guest::alloc::enter_dispatch();
     require_native_success(crate::patch_alloc::preflight_allocator());

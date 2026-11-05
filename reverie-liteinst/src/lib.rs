@@ -127,6 +127,8 @@ pub fn preflight_tool_allocator() -> std::io::Result<()> {
     patch_alloc::preflight_allocator()
 }
 #[cfg(feature = "exec-private-init")]
+pub use tool_host::ValidatedStraddlerStaleness;
+#[cfg(feature = "exec-private-init")]
 pub use tool_host::install_tool_initial_image;
 #[cfg(feature = "exec-native-injection")]
 pub use tool_host::install_tool_initial_image_with_native_exec;
@@ -139,6 +141,8 @@ pub use tool_host::prepare_tool_initial_image;
 pub use tool_host::prepare_tool_mapped_initial_image;
 #[cfg(feature = "exec-native-injection")]
 pub use tool_host::prepare_tool_successor_image;
+#[cfg(feature = "exec-private-init")]
+pub use tool_host::validate_straddler_selector;
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-87): Review the inherited compatibility event channel.
