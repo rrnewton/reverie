@@ -1394,8 +1394,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 83] = [
     ),
     (
         "reverie-liteinst/src/tool_host.rs",
-        57893,
-        "f3f4b8bfc175047eb09bf5c6a78efdf5074ec89c380f5c6100585b31fffbea21",
+        54330,
+        "ba81f827aedab70f6725f37a7df878409bf2379d76b75b390653e099913d07a4",
     ),
     (
         "reverie/Cargo.toml",
