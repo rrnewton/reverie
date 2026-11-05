@@ -913,7 +913,7 @@ fn install_runtime(
     #[cfg(feature = "exec-private-init")]
     let staleness = initial
         .as_ref()
-        .map_or(None, |image| image.straddler_staleness);
+        .and_then(|image| image.straddler_staleness);
     #[cfg(not(feature = "exec-private-init"))]
     let staleness = None;
     // The private-image (loader) installs and the strace and compat runtimes
