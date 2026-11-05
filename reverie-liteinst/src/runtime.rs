@@ -574,7 +574,7 @@ pub(crate) enum InstrumentationPreparation {
 #[cfg(feature = "exec-private-init")]
 pub(crate) struct PrivateRuntimeImage<'a> {
     pub(crate) control: crate::tool_host::PrivateImageControl<'a>,
-    pub(crate) straddler_staleness: Option<liteinst2::patcher::StalenessBudget>,
+    pub(crate) straddler_staleness: Option<Option<liteinst2::patcher::StalenessBudget>>,
     #[cfg(feature = "exec-private-init")]
     pub(crate) preparation: InstrumentationPreparation,
     #[cfg(feature = "exec-native-injection")]
@@ -911,7 +911,9 @@ fn install_runtime(
         ));
     }
     #[cfg(feature = "exec-private-init")]
-    let staleness = initial.as_ref().map(|image| image.straddler_staleness);
+    let staleness = initial
+        .as_ref()
+        .map_or(None, |image| image.straddler_staleness);
     #[cfg(not(feature = "exec-private-init"))]
     let staleness = None;
     // The private-image (loader) installs and the strace and compat runtimes

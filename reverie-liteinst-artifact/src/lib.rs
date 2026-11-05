@@ -1324,8 +1324,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 83] = [
     ),
     (
         "reverie-liteinst/src/lib.rs",
-        24024,
-        "c8a8f35f33e1c944a005a0c4e333e5f9b8ea2d8fb08650f722bdd0e581b1e217",
+        24353,
+        "5a038fb111932c1bc045074cf679dce0bef88e8c50511aee252db24bab9c2a8b",
     ),
     (
         "reverie-liteinst-preload/Cargo.toml",
@@ -1394,8 +1394,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 83] = [
     ),
     (
         "reverie-liteinst/src/tool_host.rs",
-        54484,
-        "d808e68d5e7b21e81d80b7c7078cdbbbcb693e5e28e9c60bfa5aa8339cc6fecb",
+        59035,
+        "96c710799ecfd0a2e228b9c6ee64ff1bf5846f6e2ec1c7929bb347249d002663",
     ),
     (
         "reverie/Cargo.toml",
