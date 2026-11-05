@@ -284,6 +284,20 @@ enum ImageInstall<'a, T: Tool> {
     },
 }
 
+/// Validate the straddler selector before any fatal guard is armed or
+/// gate adopted, so a malformed value returns to the native runner
+/// instead of terminating silently after adoption. Reads the runner's
+/// environ block directly: no getenv interposition and no allocation
+/// unless the parse constructs its error.
+#[cfg(feature = "exec-private-init")]
+fn validated_straddler_staleness() -> io::Result<Option<liteinst2::patcher::StalenessBudget>> {
+    use std::os::unix::ffi::OsStrExt;
+    let value = reverie_inguest::guest::support::environment_value(
+        crate::straddler::STRADDLER_STALENESS_TICKS_ENV.as_bytes(),
+    );
+    crate::straddler::straddler_staleness_from_env_value(value.map(std::ffi::OsStr::from_bytes))
+}
+
 /// Authenticated client and one native control prepared before Detcore setup.
 /// This affine owner must be consumed by the actual Tool installer.
 #[cfg(feature = "exec-private-init")]
@@ -293,6 +307,7 @@ pub struct PreparedInitialImage<T: Tool> {
     fatal: reverie_inguest::guest::exec_private::InitialImageAbortGuard,
     client: reverie_rpc_transport::InitialImageClient<T::GlobalState, GuestRpcStream>,
     control: reverie_inguest::guest::exec_private::InitialImageControl,
+    straddler_staleness: Option<liteinst2::patcher::StalenessBudget>,
 }
 
 /// Installed InitialImage, retaining fatal ownership through eager lifecycle.
@@ -326,6 +341,7 @@ pub unsafe fn prepare_tool_initial_image<T: Tool>(
     client: reverie_rpc_transport::InitialImageClient<T::GlobalState, GuestRpcStream>,
     native: *mut reverie_inguest::guest::exec_private::NativeControl,
 ) -> io::Result<PreparedInitialImage<T>> {
+    let straddler_staleness = validated_straddler_staleness()?;
     let fatal = unsafe { reverie_inguest::guest::exec_private::InitialImageAbortGuard::arm() };
     let control =
         unsafe { reverie_inguest::guest::exec_private::publish_authenticated_control(native)? };
@@ -333,6 +349,7 @@ pub unsafe fn prepare_tool_initial_image<T: Tool>(
         client,
         control,
         fatal,
+        straddler_staleness,
     })
 }
 
@@ -351,6 +368,7 @@ pub unsafe fn prepare_tool_mapped_initial_image<T: Tool>(
     client: reverie_rpc_transport::InitialImageClient<T::GlobalState, GuestRpcStream>,
     mapped: reverie_inguest::guest::exec_private::mapped_initial::MappedToolPrelude,
 ) -> io::Result<PreparedInitialImage<T>> {
+    let straddler_staleness = validated_straddler_staleness()?;
     let fatal = unsafe { reverie_inguest::guest::exec_private::InitialImageAbortGuard::arm() };
     // SAFETY: actual admitted client and physical producer contract above.
     let control = unsafe { mapped.publish_authenticated()? };
@@ -358,6 +376,7 @@ pub unsafe fn prepare_tool_mapped_initial_image<T: Tool>(
         fatal,
         client,
         control,
+        straddler_staleness,
     })
 }
 
@@ -381,6 +400,7 @@ where
         client,
         control,
         fatal,
+        straddler_staleness,
     } = prepared;
     unsafe {
         install_tool_inner::<T>(
@@ -391,6 +411,7 @@ where
             #[cfg(feature = "exec-native-injection")]
             None,
             true,
+            straddler_staleness,
         )?;
     }
     Ok(InstalledInitialImage { control, fatal })
@@ -486,6 +507,7 @@ pub struct PreparedSuccessorImage<T: Tool> {
     state: T::ThreadState,
     consumer: Box<dyn NativeSuccessorConsumer<T>>,
     control: reverie_inguest::guest::exec_private::SuccessorImageControl,
+    straddler_staleness: Option<liteinst2::patcher::StalenessBudget>,
 }
 
 /// Actual installed successor retaining fatal ownership until exact completion.
@@ -563,6 +585,7 @@ pub unsafe fn prepare_tool_successor_image<T: Tool + 'static>(
     binding: reverie_inguest::guest::exec_private::SuccessorBinding,
     mut consumer: Box<dyn NativeSuccessorConsumer<T>>,
 ) -> io::Result<PreparedSuccessorImage<T>> {
+    let straddler_staleness = validated_straddler_staleness()?;
     let fatal = SuccessorAbortGuard { active: true };
     let _private_allocations = reverie_inguest::guest::alloc::enter_dispatch();
     require_native_success(crate::patch_alloc::preflight_allocator());
@@ -584,6 +607,7 @@ pub unsafe fn prepare_tool_successor_image<T: Tool + 'static>(
         state,
         consumer,
         control,
+        straddler_staleness,
     })
 }
 
@@ -611,6 +635,7 @@ pub unsafe fn install_tool_successor_image<T: Tool + 'static>(
         state,
         mut consumer,
         control,
+        straddler_staleness,
     } = prepared;
     unsafe {
         install_tool_inner::<T>(
@@ -626,6 +651,7 @@ pub unsafe fn install_tool_successor_image<T: Tool + 'static>(
             }),
             Some(driver),
             true,
+            straddler_staleness,
         )?;
     }
     Ok(InstalledSuccessorImage {
@@ -655,6 +681,7 @@ pub unsafe fn install_tool_initial_image_with_native_exec<T: Tool + 'static>(
         fatal,
         client,
         control,
+        straddler_staleness,
     } = prepared;
     let _private_allocations = reverie_inguest::guest::alloc::enter_dispatch();
     require_native_success(qualify(client.config()));
@@ -666,6 +693,7 @@ pub unsafe fn install_tool_initial_image_with_native_exec<T: Tool + 'static>(
             Some(ImageInstall::Initial(client, &control, &fatal)),
             Some(driver),
             true,
+            straddler_staleness,
         )?;
     }
     Ok(InstalledInitialImage { fatal, control })
@@ -845,6 +873,125 @@ mod private_install_result_tests {
         assert_eq!(private_install_result(Ok(17), true).unwrap(), 17);
     }
 
+    #[derive(Default)]
+    struct StraddlerGlobal;
+
+    #[reverie::global_tool]
+    impl reverie::GlobalTool for StraddlerGlobal {
+        type Request = ();
+        type Response = ();
+        type Config = u64;
+
+        async fn receive_rpc(&self, _from: Pid, _message: ()) {
+            panic!("selector validation must precede any RPC in this fixture");
+        }
+    }
+
+    #[derive(Default)]
+    struct StraddlerTool;
+
+    #[reverie::tool]
+    impl Tool for StraddlerTool {
+        type GlobalState = StraddlerGlobal;
+        type ThreadState = ();
+
+        async fn handle_syscall_event<G: reverie::Guest<Self>>(
+            &self,
+            _guest: &mut G,
+            _syscall: reverie::syscalls::Syscall,
+        ) -> Result<i64, reverie::Error> {
+            panic!("selector validation must precede any dispatch in this fixture");
+        }
+    }
+
+    fn write_frame(peer: &mut UnixStream, payload: &[u8]) {
+        use std::io::Write;
+        peer.write_all(&(payload.len() as u32).to_be_bytes())
+            .unwrap();
+        peer.write_all(payload).unwrap();
+        peer.flush().unwrap();
+    }
+
+    fn read_frame(peer: &mut UnixStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut header = [0_u8; 4];
+        peer.read_exact(&mut header).unwrap();
+        let mut payload = vec![0_u8; u32::from_be_bytes(header) as usize];
+        peer.read_exact(&mut payload).unwrap();
+        payload
+    }
+
+    /// A malformed straddler selector is refused by the private prepare
+    /// entry as a returned `InvalidInput` (child exit 42), before the
+    /// fatal guard is armed or any gate adoption begins. Reaching
+    /// adoption instead terminates through the fixed terminal gate as
+    /// silent 127; a successful prepare (exit 43) proves nothing here
+    /// because the null native control cannot be adopted.
+    #[test]
+    fn invalid_straddler_ticks_refuse_before_gate_adoption() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        peer.set_write_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let config = reverie_rpc_transport::codec::encode(&73_u64).unwrap();
+        let digest = reverie_rpc_transport::initial_image::config_digest(&config);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            drop(peer);
+            // SAFETY: fork child is single-threaded before any other work.
+            unsafe {
+                std::env::set_var(crate::straddler::STRADDLER_STALENESS_TICKS_ENV, "banana");
+            }
+            if unsafe { reverie_inguest::trap::prepare_fixed_gates() }.is_err() {
+                unsafe { libc::_exit(95) };
+            }
+            let stream = reverie_inguest::guest::rpc::GuestRpcStream::from(stream);
+            let client = match reverie_rpc_transport::BlockingRpcClient::<
+                StraddlerGlobal,
+                reverie_inguest::guest::rpc::GuestRpcStream,
+            >::initial_image_from_connected_stream(
+                stream,
+                reverie::Tid::from_raw(17),
+                b"prepare-fixture-nonce",
+                digest,
+            ) {
+                Ok(client) => client,
+                Err(_) => unsafe { libc::_exit(96) },
+            };
+            match unsafe {
+                prepare_tool_initial_image::<StraddlerTool>(client, core::ptr::null_mut())
+            } {
+                Err(error)
+                    if error.kind() == io::ErrorKind::InvalidInput
+                        && error
+                            .to_string()
+                            .contains("REVERIE_LITEINST_STRADDLER_STALENESS_TICKS") =>
+                unsafe { libc::_exit(42) },
+                Err(_) => unsafe { libc::_exit(44) },
+                Ok(_) => unsafe { libc::_exit(43) },
+            }
+        }
+        drop(stream);
+        // Serve exactly the redemption + ack + Config exchange that
+        // fabricates the client; this is transport data, not adoption.
+        let _request = read_frame(&mut peer);
+        let mut ack = Vec::from(*b"RVINITAK");
+        ack.extend_from_slice(&1_u16.to_be_bytes());
+        ack.extend_from_slice(&digest);
+        write_frame(&mut peer, &ack);
+        write_frame(&mut peer, &config);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status), "child status {status}");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            42,
+            "malformed straddler selector must be refused before adoption"
+        );
+    }
+
     #[test]
     fn invalid_initial_endpoint_terminates_before_reserved_socket_owner_drop() {
         let progress = unsafe {
@@ -920,6 +1067,9 @@ unsafe fn install_tool_inner<T>(
         std::sync::Arc<dyn reverie_inguest::guest::native_exec::NativeExecDriver<T>>,
     >,
     #[cfg(feature = "exec-private-init")] skip_pmu: bool,
+    #[cfg(feature = "exec-private-init")] straddler_staleness: Option<
+        liteinst2::patcher::StalenessBudget,
+    >,
 ) -> io::Result<()>
 where
     T: Tool + 'static,
@@ -1196,6 +1346,7 @@ where
         #[cfg(feature = "exec-private-init")]
         initial_control.map(|control| runtime::PrivateRuntimeImage {
             control,
+            straddler_staleness,
             preparation: if skip_pmu {
                 // The authenticated entry requires a no-RCB/no-patching image.
                 // Ordinary/legacy installation retains
