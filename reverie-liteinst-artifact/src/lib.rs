@@ -1319,8 +1319,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 83] = [
     ),
     (
         "reverie-liteinst/Cargo.toml",
-        5330,
-        "e7b3c9b460a9e9eb358284f9f41615847c0f1cd3d0f2594aaa556b343cdd408c",
+        5441,
+        "3e84133b0ad9301f45b43eaca6639905e35509d1a14b2917f82d3f67be0a1028",
     ),
     (
         "reverie-liteinst/src/lib.rs",
