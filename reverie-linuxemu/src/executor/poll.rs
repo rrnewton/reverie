@@ -268,7 +268,9 @@ pub(super) fn pselect6(
         if !membership.into_iter().any(|present| present) {
             continue;
         }
-        let Some(host_fd) = host_fd(state, fd) else {
+        // A pidfd for another process shows its readiness through its shadow
+        // pipe (`readiness_host_fd`).
+        let Some(host_fd) = readiness_host_fd(state, fd) else {
             return negative_errno(libc::EBADF);
         };
         captured_alias_selected |= capture_output && output_alias(state, fd).is_some();
@@ -410,7 +412,7 @@ pub(super) fn select(memory: &mut GuestMemory, state: &LoadedStaticElf, args: &[
         if !membership.into_iter().any(|present| present) {
             continue;
         }
-        let Some(host_fd) = host_fd(state, guest_fd) else {
+        let Some(host_fd) = readiness_host_fd(state, guest_fd) else {
             return negative_errno(libc::EBADF);
         };
         let signalfd = signalfd_mask(state, guest_fd);
@@ -651,7 +653,7 @@ fn poll_with_timeout<M: GuestMemoryAccess<Error = crate::Error>>(
             // shows the shared queue, which wakes a wait below.
             poll_fd.events &= libc::POLLIN;
         }
-        match host_fd(state, poll_fd.fd) {
+        match readiness_host_fd(state, poll_fd.fd) {
             Some(host_fd) => poll_fd.fd = host_fd,
             None => {
                 poll_fd.fd = -1;
@@ -873,8 +875,13 @@ pub(super) fn epoll_ctl(memory: &GuestMemory, state: &LoadedStaticElf, args: &[u
     let Some(epoll_fd) = host_fd(state, args[0] as libc::c_int) else {
         return negative_errno(libc::EBADF);
     };
-    let Some(target_fd) = host_fd(state, args[2] as libc::c_int) else {
-        return negative_errno(libc::EBADF);
+    // A registration of a pidfd for another process watches the pidfd's
+    // shadow pipe, through a host descriptor that closes with the pidfd, so
+    // the registration ends where Linux ends it (`epoll_host_fd`).
+    let target_fd = match epoll_host_fd(state, args[2] as libc::c_int) {
+        Ok(Some(target_fd)) => target_fd,
+        Ok(None) => return negative_errno(libc::EBADF),
+        Err(error) => return error,
     };
     let operation = args[1] as libc::c_int;
     let mut event = if operation == libc::EPOLL_CTL_DEL {
