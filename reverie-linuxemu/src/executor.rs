@@ -580,6 +580,9 @@ pub fn native_loaded_state(cwd: &std::path::Path) -> LoadedStaticElf {
             objects: std::collections::BTreeMap::new(),
             proc_transfers: std::collections::BTreeMap::new(),
             epoll_transfers: Vec::new(),
+            open_peek_windows: 0,
+            peek_window_holds: Vec::new(),
+            lost_right_receives: 0,
         })),
     }
 }
