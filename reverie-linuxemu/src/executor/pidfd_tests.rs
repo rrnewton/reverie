@@ -1,6 +1,6 @@
-// pidfds for other guest processes (`executor/pidfd.rs`) and the shadow pipes
+// pidfds for other guest processes (`executor/pidfd.rs`) and the shadow sockets
 // that show their readiness (`pidfd_shadow.rs`): Linux's answers from
-// kernel/pid.c, kernel/exit.c and fs/pidfs.c, and the pipe's privacy: it is
+// kernel/pid.c, kernel/exit.c and fs/pidfs.c, and the shadow's privacy: it is
 // never a guest descriptor, every alias of the pidfd shares it, and it closes
 // with the pidfd's last descriptor.
 
@@ -15,10 +15,17 @@ const PIDFD_TEST_MESSAGE: u64 = 0x900;
 const PIDFD_TEST_IOV: u64 = 0xa00;
 const PIDFD_TEST_CONTROL: u64 = 0xb00;
 const PIDFD_TEST_BYTE: u64 = 0xc00;
-/// Every event a pidfd reports, and `POLLOUT` and `POLLPRI`, which it never
-/// does.
-const PIDFD_TEST_EVENTS_ASKED: libc::c_short =
-    libc::POLLIN | libc::POLLRDNORM | libc::POLLOUT | libc::POLLPRI;
+/// Every event a pidfd reports, and every other event poll can be asked for,
+/// which a pidfd never reports; its shadow socket would report `POLLOUT`,
+/// `POLLWRNORM` and, once hung up, `POLLRDHUP`.
+const PIDFD_TEST_EVENTS_ASKED: libc::c_short = libc::POLLIN
+    | libc::POLLRDNORM
+    | libc::POLLRDBAND
+    | libc::POLLPRI
+    | libc::POLLOUT
+    | libc::POLLWRNORM
+    | libc::POLLWRBAND
+    | libc::POLLRDHUP;
 const PIDFD_TEST_EXITED: libc::c_short = libc::POLLIN | libc::POLLRDNORM;
 const PIDFD_TEST_REAPED: libc::c_short = libc::POLLIN | libc::POLLRDNORM | libc::POLLHUP;
 
@@ -123,26 +130,6 @@ fn pidfd_test_guest_fds(executor: &ElfExecutor) -> BTreeMap<i32, RawFd> {
         .collect()
 }
 
-/// The host descriptors of this process that are ends of the pipe whose
-/// inode is `inode`.
-fn pidfd_test_pipe_ends(inode: u64) -> Vec<RawFd> {
-    let link = format!("pipe:[{inode}]");
-    let mut ends: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            // Other tests open and close descriptors meanwhile: skip any that
-            // closed before its link was read.
-            let target = std::fs::read_link(entry.path()).ok()?;
-            (target.as_os_str() == link.as_str())
-                .then(|| entry.file_name().to_str()?.parse().ok())
-                .flatten()
-        })
-        .collect();
-    ends.sort_unstable();
-    ends
-}
-
 /// The (file type, inode) of host descriptor `fd`.
 fn pidfd_test_host_identity(fd: RawFd) -> (libc::mode_t, u64) {
     // SAFETY: stat is plain data and fstat fills it.
@@ -152,17 +139,17 @@ fn pidfd_test_host_identity(fd: RawFd) -> (libc::mode_t, u64) {
     (stat.st_mode & libc::S_IFMT, stat.st_ino)
 }
 
-/// The shadow pipe of a pidfd for another process is the supervisor's alone.
-/// Opening the pidfd adds exactly one guest descriptor, the stand-in, which
-/// takes the lowest free guest number, as Linux's pidfd_open does, whatever
-/// host numbers the pipe took; the next descriptor the guest opens takes the
-/// next one. Exactly two host descriptors are ends of the pipe, the read end
-/// the pidfd holds and the write end the registry holds; neither is any guest
-/// descriptor's host descriptor, both are above the standard descriptors and
-/// close-on-exec, and a guest call that names a pipe end's host number names
-/// the guest's own descriptor of that number or none.
+/// The shadow socket of a pidfd for another process is the supervisor's
+/// alone. Opening the pidfd adds exactly one guest descriptor, the stand-in,
+/// which takes the lowest free guest number, as Linux's pidfd_open does,
+/// whatever host numbers the shadow took; the next descriptor the guest opens
+/// takes the next one. The shadow, which the pidfd holds, and its write end,
+/// which the registry holds, are sockets above the standard descriptors and
+/// close-on-exec; neither is any guest descriptor's host descriptor or the
+/// same socket as one, and a guest call that names the host number of either
+/// names the guest's own descriptor of that number or none.
 #[test]
-fn a_pidfd_shadow_pipe_never_enters_the_guest_descriptor_table() {
+fn a_pidfd_shadow_socket_never_enters_the_guest_descriptor_table() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
     let (mut parent, _child) = pidfd_test_family(&root, 2);
@@ -224,32 +211,29 @@ fn a_pidfd_shadow_pipe_never_enters_the_guest_descriptor_table() {
     ));
 
     let pidfd = parent.state.foreign_pidfds[&(fd as i32)].clone();
-    let reader = pidfd.readiness_fd();
-    let pipe = pidfd_test_host_identity(reader);
-    assert_eq!(pipe.0, libc::S_IFIFO);
-    let pipe_ends = pidfd_test_pipe_ends(pipe.1);
-    assert_eq!(
-        pipe_ends.len(),
-        2,
-        "the read end and the write end: {pipe_ends:?}"
-    );
-    assert!(pipe_ends.contains(&reader));
-    assert_eq!(parent.signal_registry.pidfd_shadow_count(pidfd.target()), 1);
-    for &end in &pipe_ends {
-        assert!(end > libc::STDERR_FILENO, "pipe end {end}");
+    let writers = parent.signal_registry.pidfd_shadow_writers(pidfd.target());
+    assert_eq!(writers.len(), 1, "the registry holds the one write end");
+    let shadow_fds = [pidfd.readiness_fd(), writers[0].as_raw_fd()];
+    let shadows = shadow_fds.map(pidfd_test_host_identity);
+    for (&end, identity) in shadow_fds.iter().zip(shadows) {
+        assert_eq!(identity.0, libc::S_IFSOCK, "shadow descriptor {end}");
+        assert!(end > libc::STDERR_FILENO, "shadow descriptor {end}");
         // SAFETY: F_GETFD of a live descriptor.
         let flags = unsafe { libc::fcntl(end, libc::F_GETFD) };
-        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC, "pipe end {end}");
+        assert_eq!(
+            flags & libc::FD_CLOEXEC,
+            libc::FD_CLOEXEC,
+            "shadow descriptor {end}"
+        );
     }
     for (&guest, &host) in after.iter().chain(&shared) {
         assert!(
-            !pipe_ends.contains(&host),
-            "guest descriptor {guest} is a pipe end"
+            !shadow_fds.contains(&host),
+            "guest descriptor {guest} is a shadow descriptor"
         );
-        assert_ne!(
-            pidfd_test_host_identity(host),
-            pipe,
-            "guest descriptor {guest} is the shadow pipe"
+        assert!(
+            !shadows.contains(&pidfd_test_host_identity(host)),
+            "guest descriptor {guest} is a shadow socket"
         );
     }
 
@@ -264,7 +248,7 @@ fn a_pidfd_shadow_pipe_never_enters_the_guest_descriptor_table() {
         i64::from(lowest[1]),
         "the next descriptor takes the next number"
     );
-    for end in pipe_ends {
+    for end in shadow_fds {
         let named = pidfd_test_call(
             &mut parent,
             &memory,
@@ -273,10 +257,9 @@ fn a_pidfd_shadow_pipe_never_enters_the_guest_descriptor_table() {
         );
         if named == 0 {
             let stat: libc::stat = read_struct(&memory, PIDFD_TEST_STAT);
-            assert_ne!(
-                (stat.st_mode & libc::S_IFMT, stat.st_ino),
-                pipe,
-                "guest descriptor {end} reached the shadow pipe"
+            assert!(
+                !shadows.contains(&(stat.st_mode & libc::S_IFMT, stat.st_ino)),
+                "guest descriptor {end} reached a shadow socket"
             );
         } else {
             assert_eq!(named, negative_errno(libc::EBADF), "guest fstat of {end}");
@@ -285,12 +268,12 @@ fn a_pidfd_shadow_pipe_never_enters_the_guest_descriptor_table() {
 }
 
 /// Every alias of a pidfd, from dup, dup2, dup3, F_DUPFD and fork, shares one
-/// record and one shadow pipe, so every alias in every process reports the
+/// record and one shadow socket, so every alias in every process reports the
 /// process's exit and its reaping, and closing one leaves the others
 /// reporting. Two aliases go into one epoll set, as on Linux, where each
 /// descriptor number is a registration of its own.
 #[test]
-fn dup_and_fork_of_a_pidfd_keep_one_shadow_pipe() {
+fn dup_and_fork_of_a_pidfd_keep_one_shadow_socket() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
     let (mut parent, mut child) = pidfd_test_family(&root, 2);
@@ -446,11 +429,11 @@ fn dup_and_fork_of_a_pidfd_keep_one_shadow_pipe() {
     );
 }
 
-/// The shadow pipe closes with the pidfd's last descriptor, in whichever
+/// The shadow socket closes with the pidfd's last descriptor, in whichever
 /// process that is, and only then; so do the descriptors that stand for the
 /// pidfd in an epoll set. The registry then drops the write end.
 #[test]
-fn closing_the_last_descriptor_of_a_pidfd_closes_its_shadow_pipe() {
+fn closing_the_last_descriptor_of_a_pidfd_closes_its_shadow_socket() {
     let root = TestDir::new();
     let memory = pidfd_test_memory();
     let (mut parent, _child) = pidfd_test_family(&root, 2);
@@ -505,21 +488,21 @@ fn closing_the_last_descriptor_of_a_pidfd_closes_its_shadow_pipe() {
     };
 
     close(&mut parent, fd);
-    assert!(shadow.upgrade().is_some(), "the dup still holds the pipe");
+    assert!(shadow.upgrade().is_some(), "the dup still holds the shadow");
     close(&mut parent, dup);
     assert!(
         shadow.upgrade().is_some(),
-        "the forked child still holds the pipe"
+        "the forked child still holds the shadow"
     );
     close(&mut sibling, fd);
     assert!(
         shadow.upgrade().is_some(),
-        "the forked child's dup still holds the pipe"
+        "the forked child's dup still holds the shadow"
     );
     close(&mut sibling, dup);
     assert!(
         shadow.upgrade().is_none(),
-        "the pidfd's last descriptor closed its shadow pipe"
+        "the pidfd's last descriptor closed its shadow socket"
     );
     // The epoll set no longer reports the pidfd.
     assert_eq!(
@@ -532,7 +515,7 @@ fn closing_the_last_descriptor_of_a_pidfd_closes_its_shadow_pipe() {
         0
     );
     parent.signal_registry.sync_pidfd_shadows();
-    assert_eq!(parent.signal_registry.pidfd_shadow_count(target), 0);
+    assert_eq!(parent.signal_registry.pidfd_shadow_writers(target).len(), 0);
 }
 
 /// `pidfd_open` names processes as Linux's does (kernel/pid.c): EINVAL for a
@@ -869,5 +852,236 @@ fn waitid_waits_for_the_child_a_pidfd_names() {
     assert_eq!(
         waitid(&mut parent, blocking, libc::WEXITED),
         negative_errno(libc::ECHILD)
+    );
+}
+
+/// The events that `epoll_wait` with a zero timeout reports for `epoll`, by
+/// registration data.
+fn pidfd_test_epoll_wait(
+    executor: &mut ElfExecutor,
+    memory: &GuestMemory,
+    epoll: i64,
+) -> BTreeMap<u64, u32> {
+    let ready = pidfd_test_call(
+        executor,
+        memory,
+        libc::SYS_epoll_wait,
+        [epoll as u64, PIDFD_TEST_EVENTS, 4, 0, 0, 0],
+    );
+    assert!(ready >= 0, "epoll_wait: {ready}");
+    (0..ready as u64)
+        .map(|index| {
+            let event: libc::epoll_event = read_struct(
+                memory,
+                PIDFD_TEST_EVENTS + index * std::mem::size_of::<libc::epoll_event>() as u64,
+            );
+            (event.u64, event.events)
+        })
+        .collect()
+}
+
+/// `epoll_ctl(epoll, operation, fd)` with `events` and data `data`.
+fn pidfd_test_epoll_ctl(
+    executor: &mut ElfExecutor,
+    memory: &GuestMemory,
+    epoll: i64,
+    operation: libc::c_int,
+    fd: i64,
+    events: u32,
+    data: u64,
+) -> i64 {
+    let event = libc::epoll_event { events, u64: data };
+    assert_eq!(
+        write_struct(&mut ProviderMemory(memory), PIDFD_TEST_EVENT, &event),
+        0
+    );
+    pidfd_test_call(
+        executor,
+        memory,
+        libc::SYS_epoll_ctl,
+        [
+            epoll as u64,
+            operation as u64,
+            fd as u64,
+            PIDFD_TEST_EVENT,
+            0,
+            0,
+        ],
+    )
+}
+
+/// The reap hangs a pidfd up even while another copy of its shadow's write
+/// end is open, as a fork of the supervisor's process leaves one in the child
+/// until the child's exec closes it: a pipe's hangup would wait for that
+/// copy, a socket's shutdown does not. Poll and epoll both see the hangup at
+/// once.
+#[test]
+fn a_reap_hangs_a_pidfd_up_while_a_copy_of_its_write_end_is_open() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let (mut parent, mut child) = pidfd_test_family(&root, 2);
+    let fd = pidfd_test_open(&mut parent, &memory, 2, 0);
+    assert!(fd >= 0);
+    let target = parent.state.foreign_pidfds[&(fd as i32)].target();
+    let writers = parent.signal_registry.pidfd_shadow_writers(target);
+    assert_eq!(writers.len(), 1);
+    // SAFETY: F_DUPFD_CLOEXEC of a live descriptor returns a new one, which
+    // the OwnedFd then owns.
+    let copy = unsafe {
+        std::os::fd::OwnedFd::from_raw_fd(libc::fcntl(
+            writers[0].as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            0,
+        ))
+    };
+    assert!(copy.as_raw_fd() >= 0);
+    drop(writers);
+    let epoll = pidfd_test_call(&mut parent, &memory, libc::SYS_epoll_create1, [0; 6]);
+    assert_eq!(
+        pidfd_test_epoll_ctl(
+            &mut parent,
+            &memory,
+            epoll,
+            libc::EPOLL_CTL_ADD,
+            fd,
+            libc::EPOLLIN as u32,
+            5
+        ),
+        0
+    );
+
+    pidfd_test_exit(&mut parent, &mut child);
+    pidfd_test_reap(&mut parent, &memory, 2);
+    assert_eq!(pidfd_test_poll(&mut parent, &memory, fd), PIDFD_TEST_REAPED);
+    assert_eq!(
+        pidfd_test_epoll_wait(&mut parent, &memory, epoll),
+        BTreeMap::from([(5, (libc::EPOLLIN | libc::EPOLLHUP) as u32)])
+    );
+    assert_eq!(parent.signal_registry.pidfd_shadow_writers(target).len(), 0);
+    drop(copy);
+}
+
+/// A pidfd reports only what Linux's `pidfd_poll` reports, never the
+/// writability, priority data or `POLLRDHUP` its shadow socket would show:
+/// poll asked for every event, select's write and exception sets, and epoll
+/// registrations asking for `EPOLLOUT` or `EPOLLRDHUP` see `POLLIN`-type
+/// readiness and the hangup alone, alive, exited and reaped. Linux refuses
+/// `EPOLLEXCLUSIVE` with `EPOLLRDHUP` and accepts it with `EPOLLOUT`.
+#[test]
+fn a_pidfd_reports_only_what_pidfd_poll_reports() {
+    let root = TestDir::new();
+    let memory = pidfd_test_memory();
+    let (mut parent, mut child) = pidfd_test_family(&root, 2);
+    let fd = pidfd_test_open(&mut parent, &memory, 2, 0);
+    assert!((0..64).contains(&fd));
+    let epoll = pidfd_test_call(&mut parent, &memory, libc::SYS_epoll_create1, [0; 6]);
+    let alias = pidfd_test_call(
+        &mut parent,
+        &memory,
+        libc::SYS_dup,
+        [fd as u64, 0, 0, 0, 0, 0],
+    );
+    let exclusive = pidfd_test_call(
+        &mut parent,
+        &memory,
+        libc::SYS_dup,
+        [fd as u64, 0, 0, 0, 0, 0],
+    );
+    for (registered, events, data) in [
+        (
+            fd,
+            (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLPRI) as u32,
+            1,
+        ),
+        (alias, (libc::EPOLLOUT | libc::EPOLLWRNORM) as u32, 2),
+    ] {
+        assert_eq!(
+            pidfd_test_epoll_ctl(
+                &mut parent,
+                &memory,
+                epoll,
+                libc::EPOLL_CTL_ADD,
+                registered,
+                events,
+                data
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        pidfd_test_epoll_ctl(
+            &mut parent,
+            &memory,
+            epoll,
+            libc::EPOLL_CTL_ADD,
+            exclusive,
+            (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLEXCLUSIVE) as u32,
+            3
+        ),
+        negative_errno(libc::EINVAL)
+    );
+    assert_eq!(
+        pidfd_test_epoll_ctl(
+            &mut parent,
+            &memory,
+            epoll,
+            libc::EPOLL_CTL_ADD,
+            exclusive,
+            (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLEXCLUSIVE) as u32,
+            3
+        ),
+        0
+    );
+    let select_sets = |parent: &mut ElfExecutor| {
+        let bit = 1_u64 << fd;
+        for set in 0..3 {
+            memory
+                .write_raw(PIDFD_TEST_INFO + set * 8, &bit.to_ne_bytes())
+                .unwrap();
+        }
+        memory.write_raw(PIDFD_TEST_STAT, &[0; 16]).unwrap();
+        let ready = pidfd_test_call(
+            parent,
+            &memory,
+            libc::SYS_select,
+            [
+                fd as u64 + 1,
+                PIDFD_TEST_INFO,
+                PIDFD_TEST_INFO + 8,
+                PIDFD_TEST_INFO + 16,
+                PIDFD_TEST_STAT,
+                0,
+            ],
+        );
+        let set = |index: u64| {
+            let mut word = [0; 8];
+            memory
+                .read_raw(PIDFD_TEST_INFO + index * 8, &mut word)
+                .unwrap();
+            u64::from_ne_bytes(word) == bit
+        };
+        (ready, [set(0), set(1), set(2)])
+    };
+
+    assert_eq!(pidfd_test_poll(&mut parent, &memory, fd), 0);
+    assert_eq!(select_sets(&mut parent), (0, [false; 3]));
+    assert!(pidfd_test_epoll_wait(&mut parent, &memory, epoll).is_empty());
+
+    pidfd_test_exit(&mut parent, &mut child);
+    assert_eq!(pidfd_test_poll(&mut parent, &memory, fd), PIDFD_TEST_EXITED);
+    assert_eq!(select_sets(&mut parent), (1, [true, false, false]));
+    let exited = libc::EPOLLIN as u32;
+    assert_eq!(
+        pidfd_test_epoll_wait(&mut parent, &memory, epoll),
+        BTreeMap::from([(1, exited), (3, exited)])
+    );
+
+    pidfd_test_reap(&mut parent, &memory, 2);
+    assert_eq!(pidfd_test_poll(&mut parent, &memory, fd), PIDFD_TEST_REAPED);
+    assert_eq!(select_sets(&mut parent), (1, [true, false, false]));
+    let reaped = (libc::EPOLLIN | libc::EPOLLHUP) as u32;
+    assert_eq!(
+        pidfd_test_epoll_wait(&mut parent, &memory, epoll),
+        BTreeMap::from([(1, reaped), (2, libc::EPOLLHUP as u32), (3, reaped)])
     );
 }

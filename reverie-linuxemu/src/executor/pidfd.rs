@@ -10,17 +10,17 @@
 
 use super::*;
 
-/// A pidfd for another guest process: the process it names, and the read end
-/// of its shadow pipe (`process_signal_publication::pidfd_shadow`), which
-/// shows the pidfd's readiness. In the guest's table the descriptor itself is
-/// a pidfd for the supervisor, which the kernel answers for as for any pidfd;
-/// every alias of the descriptor, from dup or fork, shares this record.
+/// A pidfd for another guest process: the process it names, and its shadow
+/// socket (`process_signal_publication::pidfd_shadow`), which shows the
+/// pidfd's readiness. In the guest's table the descriptor itself is a pidfd
+/// for the supervisor, which the kernel answers for as for any pidfd; every
+/// alias of the descriptor, from dup or fork, shares this record.
 #[derive(Debug)]
 pub(crate) struct ForeignPidfd {
     target: reverie::SignalProcessId,
     shadow: Arc<std::fs::File>,
-    /// A descriptor of the shadow pipe's read end for each guest descriptor
-    /// number an epoll call has named the pidfd by. Linux keys an epoll
+    /// A descriptor of the shadow for each guest descriptor number an epoll
+    /// call has named the pidfd by. Linux keys an epoll
     /// registration by descriptor number and open file description, so each
     /// number needs a host descriptor of its own; these close with the pidfd
     /// (`epoll_host_fd`).
@@ -93,15 +93,16 @@ pub(super) fn foreign_pidfd_inode(target: reverie::SignalProcessId) -> u64 {
 }
 
 /// The host descriptor whose readiness is guest descriptor `fd`'s: the shadow
-/// pipe of a pidfd for another process, whose own host descriptor never
-/// becomes readable while the run lasts, and otherwise the descriptor itself.
+/// of a pidfd for another process, whose own host descriptor never becomes
+/// readable while the run lasts, and otherwise the descriptor itself. A
+/// caller asks a shadow only for [`FOREIGN_PIDFD_POLL_EVENTS`].
 pub(super) fn readiness_host_fd(state: &LoadedStaticElf, fd: libc::c_int) -> Option<RawFd> {
     let host_fd = host_fd(state, fd)?;
     Some(foreign_pidfd(state, fd).map_or(host_fd, |pidfd| pidfd.readiness_fd()))
 }
 
 /// The host descriptor an epoll call names for guest descriptor `fd`: as
-/// [`readiness_host_fd`], with a host descriptor of the shadow pipe for each
+/// [`readiness_host_fd`], with a host descriptor of the shadow for each
 /// guest descriptor number of a pidfd for another process
 /// ([`ForeignPidfd::epoll_key_fd`]). `Ok(None)` when `fd` is not open.
 pub(super) fn epoll_host_fd(
@@ -115,6 +116,26 @@ pub(super) fn epoll_host_fd(
         Some(pidfd) => pidfd.epoll_key_fd(fd).map(Some),
         None => Ok(Some(host_fd)),
     }
+}
+
+/// The events that poll and select ask a pidfd's shadow for: all that
+/// Linux's `pidfd_poll` reports besides `POLLHUP`, which poll reports
+/// unasked (fs/pidfs.c). The shadow is a socket, which also reports that it
+/// is writable and, once hung up, `POLLRDHUP`; a pidfd reports neither.
+pub(super) const FOREIGN_PIDFD_POLL_EVENTS: libc::c_short = libc::POLLIN | libc::POLLRDNORM;
+
+/// The events of an epoll registration of a pidfd's shadow, for a guest's
+/// registration of the pidfd with `events`: the same, without the readiness
+/// a pidfd never reports and its shadow socket does (see
+/// [`FOREIGN_PIDFD_POLL_EVENTS`]). With `EPOLLEXCLUSIVE`, Linux refuses
+/// (EINVAL) any of those but `EPOLLOUT`, so only `EPOLLOUT` is taken then,
+/// and the host refuses the rest as Linux does.
+pub(super) fn foreign_pidfd_epoll_events(events: u32) -> u32 {
+    let mut never = libc::EPOLLOUT as u32;
+    if events & libc::EPOLLEXCLUSIVE as u32 == 0 {
+        never |= (libc::EPOLLWRNORM | libc::EPOLLWRBAND | libc::EPOLLRDHUP) as u32;
+    }
+    events & !never
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -162,11 +183,11 @@ fn supervisor_pidfd(flags: libc::c_uint) -> Result<std::fs::File, i64> {
 
 /// `pidfd_open(pid, flags)` for a guest process other than the caller's:
 /// a pidfd for the supervisor stands in for it in the guest's table, and a
-/// shadow pipe shows its readiness ([`ForeignPidfd`]). Like Linux, it opens
+/// shadow socket shows its readiness ([`ForeignPidfd`]). Like Linux, it opens
 /// one for a process that has exited and has not been reaped, which is then
 /// readable at once.
 // TODO-HUMAN-REVIEW(https://github.com/rrnewton/reverie/pull/1410): Review pidfds for other guest
-// processes, their stand-ins and their shadow pipes.
+// processes, their stand-ins and their shadow sockets.
 fn foreign_pidfd_open(state: &mut LoadedStaticElf, pid: libc::pid_t, flags: libc::c_uint) -> i64 {
     let target = match foreign_pidfd_target(state, pid) {
         Ok(target) => target,

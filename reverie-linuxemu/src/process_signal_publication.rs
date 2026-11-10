@@ -330,7 +330,7 @@ pub struct ProcessFamilyState {
             reverie::OrphanPlacementResult,
         ),
     >,
-    // The write ends of the shadow pipes of the pidfds that name each
+    // The write ends of the shadow sockets of the pidfds that name each
     // process, kept in line with its exit and its reaping (`pidfd_shadow`).
     pidfd_shadows: BTreeMap<ProcessKey, pidfd_shadow::PidfdShadowWriters>,
 }
