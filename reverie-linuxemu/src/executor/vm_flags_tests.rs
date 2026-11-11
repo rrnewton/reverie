@@ -351,7 +351,16 @@ fn removing_write_from_private_anonymous_memory_leaves_its_charge_unknown() {
         .write(true)
         .open(&path)
         .unwrap();
-    let file_facts = super::vm_flags::FileVmFacts::of(&file);
+    // The facts the mmap below captures, its shape probed where the
+    // directory is on overlayfs.
+    let file_facts = super::vm_flags::FileVmFacts::of(
+        &file,
+        &[super::vm_flags::MapShape {
+            prot: RW as u8,
+            shared: false,
+            offset: 0,
+        }],
+    );
     let fd = 77;
     executor.state.files.insert(fd, file);
     let mut owner = memory.clone();
@@ -2173,6 +2182,7 @@ fn file_mappings_whose_captured_flags_differ_or_are_not_known_report_no_merged_f
                 raw_device: *raw_device,
                 raw_inode: *raw_inode,
                 vm_facts: None,
+                probe_thp: false,
             });
         memory.describe_mapping(guest, PAGE, None, 0, Some(unknown));
         assert_eq!(
