@@ -201,13 +201,23 @@ fn fstat_identity(fd: libc::c_int) -> Option<(u64, u64)> {
 /// `None` where the mount is not in the supervisor's namespace (an internal
 /// one, such as a memfd's), whose files' `st_dev` is the superblock's.
 fn superblock_device(fd: libc::c_int) -> Option<u64> {
-    let fdinfo = read_small(&format!("/proc/self/fdinfo/{fd}"))?;
+    let started = std::time::Instant::now();
+    let fdinfo = read_small(&format!("/proc/self/fdinfo/{fd}"));
+    eprintln!("HOSTFILEPHASE fdinfo_read ns={}", started.elapsed().as_nanos());
+    let fdinfo = fdinfo?;
     let mount = fdinfo
         .lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))?
         .trim()
         .to_owned();
-    let mountinfo = read_small("/proc/self/mountinfo")?;
+    let started = std::time::Instant::now();
+    let mountinfo = read_small("/proc/self/mountinfo");
+    eprintln!(
+        "HOSTFILEPHASE mountinfo_read ns={} bytes={}",
+        started.elapsed().as_nanos(),
+        mountinfo.as_ref().map_or(0, |m| m.len())
+    );
+    let mountinfo = mountinfo?;
     let device = mountinfo.lines().find_map(|line| {
         let mut fields = line.split(' ');
         (fields.next()? == mount).then(|| fields.nth(1))?

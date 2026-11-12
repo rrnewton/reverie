@@ -428,6 +428,7 @@ pub(crate) fn noreplace_error(
 }
 
 pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: &[u64; 6]) -> i64 {
+    let mmap_entry = std::time::Instant::now();
     // x86-64's sys_mmap refuses an unaligned offset before anything else,
     // for an anonymous mapping too.
     if !args[5].is_multiple_of(PAGE_SIZE) {
@@ -539,6 +540,14 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
         // streamed below, so the host never holds a copy of the whole range
         // beside the one in guest memory
         // (https://github.com/rrnewton/reverie/issues/1063).
+        crate::trace_host_read(
+            "mapcall",
+            file,
+            args[5],
+            length,
+            None,
+            mmap_entry.elapsed().as_nanos(),
+        );
         let mut first = vec![0; length.min(MMAP_FILE_CHUNK)];
         let read = match read_file_range(file, &mut first, args[5]) {
             Ok(read) => read,
@@ -574,6 +583,9 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
     } else {
         None
     };
+    if !is_anonymous {
+        eprintln!("HOSTFILEPHASE ident ns={}", mmap_entry.elapsed().as_nanos());
+    }
     let Ok(reservation) = memory.reserve_region(address, length as u64, RegionKind::Mmap) else {
         return negative_errno(libc::ENOMEM);
     };
@@ -635,6 +647,9 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
             }
         }
     }
+    if !is_anonymous {
+        eprintln!("HOSTFILEPHASE copied ns={}", mmap_entry.elapsed().as_nanos());
+    }
     // The protection bits were validated above, so they fit a byte.
     if memory
         .map_user_protection(address, length as u64, prot as u8)
@@ -665,6 +680,9 @@ pub(super) fn mmap(memory: &mut GuestMemory, state: &mut LoadedStaticElf, args: 
     );
     if !fixed {
         state.mm.mmap_next = state.mm.mmap_next.max(end);
+    }
+    if !is_anonymous {
+        eprintln!("HOSTFILEPHASE done ns={}", mmap_entry.elapsed().as_nanos());
     }
     memory.physical_to_user(address).unwrap_or(address) as i64
 }
@@ -839,7 +857,17 @@ fn read_file_range(file: &std::fs::File, buffer: &mut [u8], offset: u64) -> std:
     while count < buffer.len() {
         #[cfg(test)]
         entry_host_wait_tests::observe_mmap_file_read();
-        match file.read_at(&mut buffer[count..], offset.saturating_add(count as u64)) {
+        let started = std::time::Instant::now();
+        let result = file.read_at(&mut buffer[count..], offset.saturating_add(count as u64));
+        crate::trace_host_read(
+            "mmap",
+            file,
+            offset.saturating_add(count as u64),
+            buffer.len() - count,
+            result.as_ref().ok().copied(),
+            started.elapsed().as_nanos(),
+        );
+        match result {
             Ok(0) => break,
             Ok(read) => count += read,
             Err(error) => return Err(error),

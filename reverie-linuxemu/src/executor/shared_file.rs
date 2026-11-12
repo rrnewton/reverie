@@ -333,7 +333,17 @@ pub(super) fn mmap_with_shared_files(
             while count < length {
                 #[cfg(test)]
                 entry_host_wait_tests::observe_mmap_file_read();
-                match file.read_at(&mut bytes[count..], args[5].saturating_add(count as u64)) {
+                let started = std::time::Instant::now();
+                let result = file.read_at(&mut bytes[count..], args[5].saturating_add(count as u64));
+                crate::trace_host_read(
+                    "shared",
+                    file,
+                    args[5].saturating_add(count as u64),
+                    length - count,
+                    result.as_ref().ok().copied(),
+                    started.elapsed().as_nanos(),
+                );
+                match result {
                     Ok(0) => break,
                     Ok(read) => count += read,
                     Err(error) => return Ok(io_error(error)),

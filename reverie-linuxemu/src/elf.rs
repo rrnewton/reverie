@@ -2094,7 +2094,17 @@ fn read_file_image(file: &File) -> std::io::Result<Vec<u8>> {
     let mut image = Vec::new();
     let mut buffer = [0; 64 * 1024];
     loop {
-        let count = match file.read_at(&mut buffer, image.len() as u64) {
+        let started = std::time::Instant::now();
+        let result = file.read_at(&mut buffer, image.len() as u64);
+        crate::trace_host_read(
+            "exec",
+            file,
+            image.len() as u64,
+            buffer.len(),
+            result.as_ref().ok().copied(),
+            started.elapsed().as_nanos(),
+        );
+        let count = match result {
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -2944,9 +2954,19 @@ fn read_interpreter(path: &str) -> Result<(Vec<u8>, Arc<File>)> {
             what: "the program interpreter's image",
             bytes: length,
         })?;
-    (&file)
+    let started = std::time::Instant::now();
+    let interp_read = (&file)
         .take(MAX_INTERPRETER_BYTES + 1)
-        .read_to_end(&mut image)
+        .read_to_end(&mut image);
+    crate::trace_host_read(
+        "interp",
+        &file,
+        0,
+        length,
+        interp_read.as_ref().ok().copied(),
+        started.elapsed().as_nanos(),
+    );
+    interp_read
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::OutOfMemory {
                 Error::HostAllocation {

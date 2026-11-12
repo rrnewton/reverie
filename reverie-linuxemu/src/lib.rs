@@ -40,6 +40,31 @@
 
 #![cfg(target_arch = "x86_64")]
 
+/// MEASUREMENT ONLY (dh-idlude step 1, not for landing): one stderr line per
+/// host read of a file's bytes for guest memory.
+pub(crate) fn trace_host_read(
+    site: &str,
+    file: &std::fs::File,
+    offset: u64,
+    want: usize,
+    got: Option<usize>,
+    ns: u128,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let (dev, ino, size) = file
+        .metadata()
+        .map(|m| (m.dev(), m.ino(), m.size()))
+        .unwrap_or((0, 0, 0));
+    use std::os::fd::AsRawFd;
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    eprintln!(
+        "HOSTFILEREAD site={site} dev={dev} ino={ino} size={size} off={offset} want={want} got={} ns={ns} path={path}",
+        got.map_or(-1, |g| g as i64)
+    );
+}
+
 pub mod core_dump;
 pub mod credentials;
 pub mod elf;
