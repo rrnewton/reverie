@@ -2355,8 +2355,8 @@ const CONTENT_REVERIE_CATALOG: [(&str, u64, &str); 88] = [
     ),
     (
         "reverie/src/guest.rs",
-        115027,
-        "99fc363ab312a205f6724c640358392749b8ce791c802bf83f829d195a30d8e6",
+        117283,
+        "0e63261817ff0374e904d8aab18d54c4a6a52e9aa349ca585f0c48f0245dfe65",
     ),
     (
         "reverie/src/pidfd_self.rs",
@@ -44975,6 +44975,11 @@ mod tests {
             144919,
             "1e64f1c66b965f9fd53539ac21f0fd400eb40062173822e5f4b060872d0306b1",
         ),
+        (
+            "reverie/src/guest.rs",
+            117283,
+            "0e63261817ff0374e904d8aab18d54c4a6a52e9aa349ca585f0c48f0245dfe65",
+        ),
     ];
 
     /// Seals over prefixes of `CONTENT_REVERIE_CATALOG_BINDINGS`: (rows covered,
@@ -45116,6 +45121,10 @@ mod tests {
         (
             147,
             "3fdb7786a90a9f85b1c3f34eb65568f957c5c3a674bc6cbcae905eea479ab97c",
+        ),
+        (
+            148,
+            "7b43bf1d78696ec7b86a362c691baa58599e97f2647d32fc22dd21c71f66e439",
         ),
     ];
 
@@ -47481,6 +47490,11 @@ mod tests {
                 "reverie-rpc-transport/src/server.rs",
                 138998,
                 "1cee90c1842b26182d6b79c42dcb0b34d6eca7eb59f53ec5f00ee0d5d74ce4a3",
+            ),
+            (
+                "reverie/src/guest.rs",
+                115027,
+                "99fc363ab312a205f6724c640358392749b8ce791c802bf83f829d195a30d8e6",
             ),
         ];
         // A re-bind records its previous tuple above, for every path, not only these.
