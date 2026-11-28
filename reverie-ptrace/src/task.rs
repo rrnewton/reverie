@@ -2765,9 +2765,10 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// Whether thread `tid`'s address space still holds the canary at the end of
-/// its unsealed repair page, read with `process_vm_readv`.
-fn scratch_canary_intact(tid: Pid) -> bool {
+/// What reading the canary at the end of thread `tid`'s unsealed
+/// repair page, with `process_vm_readv`, proves: a short or failed
+/// read is a failed observation, not an absent canary.
+fn scratch_canary_observation(tid: Pid) -> ScratchObservation {
     let mut found = [0u8; SCRATCH_CANARY.len()];
     let local = libc::iovec {
         iov_base: found.as_mut_ptr().cast(),
@@ -2780,7 +2781,20 @@ fn scratch_canary_intact(tid: Pid) -> bool {
     // SAFETY: `local` describes `found`, which outlives the call; the remote
     // side is only read.
     let read = unsafe { libc::process_vm_readv(tid.as_raw(), &local, 1, &remote, 1, 0) };
-    read == found.len() as isize && found == SCRATCH_CANARY
+    if read != found.len() as isize {
+        return ScratchObservation::Failed;
+    }
+    if found == SCRATCH_CANARY {
+        ScratchObservation::Owned
+    } else {
+        ScratchObservation::NotOwned
+    }
+}
+
+/// Whether thread `tid`'s address space still holds the canary at the end of
+/// its unsealed repair page, read with `process_vm_readv`.
+fn scratch_canary_intact(tid: Pid) -> bool {
+    scratch_canary_observation(tid) == ScratchObservation::Owned
 }
 
 /// Whether the mapping that holds the repair page in thread `tid`'s address
@@ -2806,19 +2820,21 @@ fn scratch_canary_intact(tid: Pid) -> bool {
 /// the contract, another guest thread can remap the page in between, and
 /// the write then lands in whatever that thread mapped there: a mapping the
 /// guest itself made at the address Reverie reserves.
-fn scratch_mapping_owned(tid: Pid) -> bool {
+fn scratch_mapping_observation(tid: Pid) -> ScratchObservation {
     use std::io::BufRead;
     // One transient descriptor, which a concurrent launch must not take.
     let _open = crate::launch_window::TransientOpen::begin();
     let Ok(maps) = std::fs::File::open(format!("/proc/{tid}/maps")) else {
-        return false;
+        return ScratchObservation::Failed;
     };
     let mut maps = std::io::BufReader::new(maps);
     let mut line = Vec::new();
     loop {
         line.clear();
         match maps.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return false,
+            // Every mapping is below the scratch page: a proven hole.
+            Ok(0) => return ScratchObservation::NotOwned,
+            Err(_) => return ScratchObservation::Failed,
             Ok(_) => {}
         }
         // A path may be any bytes; every field read here is ASCII.
@@ -2831,7 +2847,7 @@ fn scratch_mapping_owned(tid: Pid) -> bool {
             fields.next(),
             fields.next(),
         ) else {
-            return false;
+            return ScratchObservation::Failed;
         };
         let Some((Ok(low), Ok(high))) = range.split_once('-').map(|(low, high)| {
             (
@@ -2839,14 +2855,14 @@ fn scratch_mapping_owned(tid: Pid) -> bool {
                 usize::from_str_radix(high, 16),
             )
         }) else {
-            return false;
+            return ScratchObservation::Failed;
         };
         // The lines are in address order.
         if high <= cp::SCRATCH_BASE {
             continue;
         }
         let perms = perms.as_bytes();
-        return low <= cp::SCRATCH_BASE
+        let owned = low <= cp::SCRATCH_BASE
             && cp::SCRATCH_BASE + cp::SCRATCH_SIZE <= high
             && perms.len() == 4
             && perms[..2] == *b"rw"
@@ -2855,7 +2871,20 @@ fn scratch_mapping_owned(tid: Pid) -> bool {
             && device == "00:00"
             && inode == "0"
             && fields.next().is_none();
+        return if owned {
+            ScratchObservation::Owned
+        } else {
+            ScratchObservation::NotOwned
+        };
     }
+}
+
+/// Whether the mapping observation proved the pre-init kind above.
+/// Repairs keep their bool contract (a failed observation does not
+/// authorize a repair); forced-store authorization uses the
+/// tri-state observation directly.
+fn scratch_mapping_owned(tid: Pid) -> bool {
+    scratch_mapping_observation(tid) == ScratchObservation::Owned
 }
 
 /// The `si_code` of a SIGILL for an illegal operand (`ud2`), which `libc`
@@ -20328,6 +20357,263 @@ impl<L: Tool + 'static> TracedTask<L> {
     }
 }
 
+/// Whether `raw` (a `sysconf(_SC_PAGESIZE)` result) is a verified native
+/// base-page size this backend's fixed pages can be measured in.
+fn verified_native_page_size_from(raw: i64) -> Option<usize> {
+    let page = usize::try_from(raw).ok()?;
+    (page >= 4096 && page.is_power_of_two()).then_some(page)
+}
+
+/// The verified native base-page size. A fixed backend mapping made
+/// with a smaller logical size still spans this whole page in the
+/// guest, so owned-page arithmetic must never estimate it: an
+/// unverified size (a failed or implausible `sysconf`) yields
+/// `None` and callers that authorize stores by page must refuse.
+/// Substituting a 4 KiB logical size would understate the protected
+/// span on a larger-page host.
+fn native_page_size() -> Option<usize> {
+    // SAFETY: sysconf takes a plain name and writes nothing.
+    verified_native_page_size_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+}
+
+/// The native-page span covering `[base, base + len)`: the EFFECTIVE
+/// destination pages of a store there, start aligned down and end
+/// aligned up to whole native pages. `None` on overflow, which an
+/// authorizing caller refuses rather than wraps.
+fn native_page_span(base: usize, len: usize, native_page: usize) -> Option<(usize, usize)> {
+    let start = base / native_page * native_page;
+    let end = base
+        .checked_add(len)?
+        .div_ceil(native_page)
+        .checked_mul(native_page)?;
+    Some((start, end - start))
+}
+
+/// What the backend can prove about the SIGTRAP repair page in one
+/// address space. Only `Unowned` authorizes treating the fixed
+/// scratch address as ordinary guest memory; `Unknown` (a failed
+/// observation, or a state that proves nothing about the mapping)
+/// clips exactly like `Owned`, because a failed observation is not
+/// evidence that no backend page is there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchOwnership {
+    Owned,
+    Unowned,
+    Unknown,
+}
+
+/// One scratch-ownership observation: what it proved, or that it
+/// could not be made. A failed observation is unknown, never a
+/// proof of absence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchObservation {
+    Owned,
+    NotOwned,
+    Failed,
+}
+
+fn scratch_ownership_from(
+    state: u8,
+    canary: ScratchObservation,
+    mapping: ScratchObservation,
+) -> ScratchOwnership {
+    match state {
+        SCRATCH_SEALED => ScratchOwnership::Owned,
+        // No backend page has been mapped in this image yet: setup
+        // has not run, so there is nothing of the backend's to own.
+        SCRATCH_PENDING => ScratchOwnership::Unowned,
+        SCRATCH_UNSEALED => match (canary, mapping) {
+            (ScratchObservation::Owned, ScratchObservation::Owned) => ScratchOwnership::Owned,
+            // Both observations succeeded and agree the backend page
+            // is gone: only then is absence proven in an unsealed
+            // space, where the guest could also have moved the page.
+            (ScratchObservation::NotOwned, ScratchObservation::NotOwned) => {
+                ScratchOwnership::Unowned
+            }
+            _ => ScratchOwnership::Unknown,
+        },
+        // Repairs off (`SCRATCH_UNAVAILABLE`) and any unknown state
+        // prove nothing about whether a backend page is mapped.
+        _ => ScratchOwnership::Unknown,
+    }
+}
+
+/// The repair page's ownership in `tid`'s address space right now,
+/// for the forced store's authorization. Sealed is owned by the
+/// seal itself. Unsealed consults the canary and the mapping kind;
+/// either observation failing is `Unknown`, not unowned. Pending
+/// setup has mapped nothing in this image. Repairs-off
+/// (`SCRATCH_UNAVAILABLE`) proves nothing about whether the page
+/// is mapped, so it is `Unknown` here even though repairs do not
+/// use the page.
+fn proc_mem_scratch_ownership(state: u8, tid: Pid) -> ScratchOwnership {
+    if state != SCRATCH_UNSEALED {
+        return scratch_ownership_from(
+            state,
+            ScratchObservation::Failed,
+            ScratchObservation::Failed,
+        );
+    }
+    scratch_ownership_from(
+        state,
+        scratch_canary_observation(tid),
+        scratch_mapping_observation(tid),
+    )
+}
+
+/// Whether a forced store must stop before the scratch page: it is
+/// the backend's, or ownership could not be proven either way.
+fn proc_mem_scratch_owned(state: u8, tid: Pid) -> bool {
+    proc_mem_scratch_ownership(state, tid) != ScratchOwnership::Unowned
+}
+
+/// The native guest ABI of this backend's tasks, for effective-address
+/// admission: the same selection the reserved-input layout is
+/// authenticated with (`task::reserved_input`).
+fn native_input_abi() -> reverie::reserved_input::InputAbi {
+    #[cfg(target_arch = "x86_64")]
+    {
+        reverie::reserved_input::InputAbi::X86_64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        reverie::reserved_input::InputAbi::Aarch64
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        compile_error!("effective-address admission needs a native input ABI for this arch")
+    }
+}
+
+/// The prefix of `[address, address + length)` proven not to land on a
+/// page this backend owns in the guest, under every supported
+/// effective user-address spelling. The trampoline is always owned; the
+/// SIGTRAP repair page only while `scratch_owned`, and the reserved input
+/// page only while its authenticated `reserved_input` layout is set. Those
+/// pages are host mappings, not guest memory, so a guest's own
+/// `/proc/<task>/mem` store treats them as unbacked and stops there.
+///
+/// Admission is by effective destination, not raw spelling: each owned
+/// range, expanded to the whole native pages it effectively occupies, is
+/// tested with the reserved-input conservative rule
+/// ([`reverie::reserved_input::ReservedInputLayout::possibly_overlaps`]),
+/// which a tagged or LAM spelling cannot slip past merely because the
+/// raw address misses the page. A candidate whose end overflows is
+/// uncertainty and refuses (`None`), never disjoint. Only the longest
+/// prefix proven disjoint under every spelling is preserved.
+fn proc_mem_prefix_len_before_owned_pages(
+    address: u64,
+    length: usize,
+    native_page: usize,
+    scratch_owned: bool,
+    reserved_input: Option<reverie::reserved_input::ReservedInputLayout>,
+    abi: reverie::reserved_input::InputAbi,
+) -> Option<usize> {
+    // Every owned range is checked as the whole native pages it
+    // effectively occupies, not only its logical extent: a store
+    // landing anywhere in one of those pages lands on this
+    // backend's page.
+    let mut ranges = [(0, 0), (0, 0), (0, 0)];
+    let mut count = 0;
+    ranges[count] = native_page_span(cp::TRAMPOLINE_BASE, cp::TRAMPOLINE_SIZE, native_page)?;
+    count += 1;
+    if scratch_owned {
+        ranges[count] = native_page_span(cp::SCRATCH_BASE, cp::SCRATCH_SIZE, native_page)?;
+        count += 1;
+    }
+    if let Some(layout) = reserved_input {
+        ranges[count] = native_page_span(
+            usize::try_from(layout.base).ok()?,
+            layout.page_bytes,
+            native_page,
+        )?;
+        count += 1;
+    }
+    let mut allowed = length;
+    for &(page_start, page_size) in &ranges[..count] {
+        // The layout is the rule's carrier only: its extent is this
+        // owned range's whole-page span, never a write authority.
+        let range = reverie::reserved_input::ReservedInputLayout {
+            base: page_start as u64,
+            page_bytes: page_size,
+            abi,
+        };
+        if !range.possibly_overlaps(address, allowed).ok()? {
+            continue;
+        }
+        // Possibly-overlap is monotone in length for a fixed start, and
+        // length 0 never overlaps: binary-search the longest prefix
+        // still proven disjoint from this range.
+        let mut safe = 0;
+        let mut unsafe_len = allowed;
+        while safe + 1 < unsafe_len {
+            let mid = safe + (unsafe_len - safe) / 2;
+            if range.possibly_overlaps(address, mid).ok()? {
+                unsafe_len = mid;
+            } else {
+                safe = mid;
+            }
+        }
+        allowed = safe;
+        if allowed == 0 {
+            break;
+        }
+    }
+    Some(allowed)
+}
+
+impl<L: Tool + 'static> TracedTask<L> {
+    /// [`Guest::write_proc_mem_prefix`] with the native page-size lookup
+    /// supplied by the caller, so a test can drive a failed lookup
+    /// through the same nonempty-write guard. An empty store succeeds
+    /// before the lookup is consulted, as the trait contract requires.
+    fn write_proc_mem_prefix_with_page_size(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        native_page: Option<usize>,
+    ) -> Result<usize, Errno> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        // This is the guest's bound mem-file write, not a Tool memory write,
+        // so it does not go through ToolMemory. It nevertheless stops at
+        // the pages this backend owns in this address space right now,
+        // which are not guest memory.
+        let scratch_owned = proc_mem_scratch_owned(
+            self.sigtrap_scratch_state.load(Ordering::SeqCst),
+            self.tid(),
+        );
+        let reserved_input = match (self.input_control(), self.reserved_input_task) {
+            (Some(control), Some(identity)) => control.layout(identity),
+            _ => None,
+        };
+        // No verified native page size, no authorization: owned-page
+        // arithmetic in an assumed size could understate the span a
+        // store must stop before.
+        let Some(native_page) = native_page else {
+            return Err(Errno::EIO);
+        };
+        let Some(allowed) = proc_mem_prefix_len_before_owned_pages(
+            address,
+            bytes.len(),
+            native_page,
+            scratch_owned,
+            reserved_input,
+            native_input_abi(),
+        ) else {
+            return Err(Errno::EIO);
+        };
+        if allowed == 0 {
+            return Err(Errno::EIO);
+        }
+        let address = usize::try_from(address).map_err(|_| Errno::EIO)?;
+        let addr = AddrMut::<u8>::from_raw(address).ok_or(Errno::EIO)?;
+        self.assume_stopped()
+            .write_proc_mem_prefix(addr, &bytes[..allowed])
+    }
+}
+
 #[async_trait]
 impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
     type Memory = crate::tool_memory::ToolMemory;
@@ -20504,6 +20790,10 @@ impl<L: Tool + 'static> Guest<L> for TracedTask<L> {
 
     fn memory(&self) -> Self::Memory {
         crate::tool_memory::ToolMemory::new(self.assume_stopped())
+    }
+
+    fn write_proc_mem_prefix(&mut self, address: u64, bytes: &[u8]) -> Result<usize, Errno> {
+        self.write_proc_mem_prefix_with_page_size(address, bytes, native_page_size())
     }
 
     async fn regs(&mut self) -> libc::user_regs_struct {
@@ -21424,6 +21714,9 @@ mod exec_owner_tests;
 #[cfg(test)]
 #[path = "task_set_blocked_signals_tests.rs"]
 mod set_blocked_signals_tests;
+#[cfg(test)]
+#[path = "task_write_proc_mem_tests.rs"]
+mod write_proc_mem_tests;
 
 #[cfg(test)]
 mod tests {
@@ -21453,6 +21746,89 @@ mod tests {
         assert_eq!(mask_keeping_never_shielded(!0, 0) & unblockable, 0);
     }
 
+    /// Only a verified native page size may authorize page arithmetic:
+    /// a failed or implausible `sysconf` is a refusal, never a 4 KiB
+    /// guess that would understate the protected span on a
+    /// larger-page host.
+    #[test]
+    fn verified_native_page_size_refuses_unverified_values() {
+        use super::verified_native_page_size_from;
+        assert_eq!(verified_native_page_size_from(-1), None);
+        assert_eq!(verified_native_page_size_from(0), None);
+        assert_eq!(verified_native_page_size_from(2048), None);
+        assert_eq!(verified_native_page_size_from(4097), None);
+        assert_eq!(verified_native_page_size_from(4096), Some(4096));
+        assert_eq!(verified_native_page_size_from(16384), Some(16384));
+        assert_eq!(verified_native_page_size_from(65536), Some(65536));
+    }
+
+    /// Owned ranges cover whole native pages: an unaligned backend
+    /// base protects from its page start, and overflow refuses.
+    #[test]
+    fn native_page_span_covers_whole_effective_pages() {
+        use super::native_page_span;
+        assert_eq!(
+            native_page_span(0x1_1000, 0x1000, 0x1_0000),
+            Some((0x1_0000, 0x1_0000))
+        );
+        assert_eq!(
+            native_page_span(0x1_f000, 0x2000, 0x1_0000),
+            Some((0x1_0000, 0x2_0000))
+        );
+        assert_eq!(native_page_span(usize::MAX - 7, 16, 4096), None);
+    }
+
+    /// A failed scratch observation is unknown, never unowned, and
+    /// repairs-off proves nothing about whether the page is mapped:
+    /// both clip like owned. Only two successful not-backend
+    /// observations prove the page unowned in an unsealed space.
+    #[test]
+    fn scratch_ownership_never_reads_unknown_as_unowned() {
+        use super::SCRATCH_PENDING;
+        use super::SCRATCH_SEALED;
+        use super::SCRATCH_UNAVAILABLE;
+        use super::SCRATCH_UNSEALED;
+        use super::ScratchObservation;
+        use super::ScratchOwnership;
+        use super::scratch_ownership_from;
+        let owned = ScratchObservation::Owned;
+        let not_owned = ScratchObservation::NotOwned;
+        let failed = ScratchObservation::Failed;
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_SEALED, failed, failed),
+            ScratchOwnership::Owned
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_PENDING, failed, failed),
+            ScratchOwnership::Unowned
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_UNAVAILABLE, failed, failed),
+            ScratchOwnership::Unknown
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_UNSEALED, owned, owned),
+            ScratchOwnership::Owned
+        );
+        assert_eq!(
+            scratch_ownership_from(SCRATCH_UNSEALED, not_owned, not_owned),
+            ScratchOwnership::Unowned
+        );
+        for (canary, mapping) in [
+            (failed, owned),
+            (owned, failed),
+            (not_owned, owned),
+            (owned, not_owned),
+            (failed, failed),
+        ] {
+            assert_eq!(
+                scratch_ownership_from(SCRATCH_UNSEALED, canary, mapping),
+                ScratchOwnership::Unknown,
+                "canary {canary:?}, mapping {mapping:?}"
+            );
+        }
+    }
+
     /// The mask changes only in a syscall callback, outside a frame-mode event
     /// and a signal callback, on a tracer thread no seccomp filter restricts.
     #[test]
@@ -21463,6 +21839,163 @@ mod tests {
         assert!(!may_set_blocked_signals(true, true, false, false));
         assert!(!may_set_blocked_signals(true, false, true, false));
         assert!(!may_set_blocked_signals(true, false, false, true));
+    }
+
+    #[test]
+    fn proc_mem_prefix_stops_at_owned_runtime_private_pages() {
+        use reverie::reserved_input::InputAbi;
+        use reverie::reserved_input::RESERVED_INPUT_BASE;
+        use reverie::reserved_input::ReservedInputLayout;
+
+        use super::proc_mem_prefix_len_before_owned_pages;
+        use crate::cp;
+
+        let trampoline = cp::TRAMPOLINE_BASE as u64;
+        let scratch = cp::SCRATCH_BASE as u64;
+        let input = RESERVED_INPUT_BASE;
+        let reserved = ReservedInputLayout {
+            base: RESERVED_INPUT_BASE,
+            page_bytes: 0x4000,
+            abi: InputAbi::Aarch64,
+        };
+        let prefix = |address, length, native_page, scratch_owned, reserved_input| {
+            proc_mem_prefix_len_before_owned_pages(
+                address,
+                length,
+                native_page,
+                scratch_owned,
+                reserved_input,
+                InputAbi::Aarch64,
+            )
+        };
+
+        // The trampoline is always owned, for its whole native page.
+        for native_page in [0x1000, 0x4000, 0x1_0000] {
+            assert_eq!(prefix(trampoline - 8, 8, native_page, false, None), Some(8));
+            assert_eq!(prefix(trampoline - 3, 8, native_page, false, None), Some(3));
+            assert_eq!(prefix(trampoline, 8, native_page, false, None), Some(0));
+            assert_eq!(
+                prefix(
+                    trampoline + cp::TRAMPOLINE_SIZE as u64,
+                    8,
+                    native_page,
+                    false,
+                    None
+                ),
+                if native_page > cp::TRAMPOLINE_SIZE {
+                    Some(0)
+                } else {
+                    Some(8)
+                }
+            );
+            assert_eq!(
+                prefix(trampoline + native_page as u64, 8, native_page, false, None),
+                Some(8)
+            );
+            // A range spanning the whole trampoline into scratch still stops
+            // at the trampoline's first byte.
+            assert_eq!(
+                prefix(trampoline - 3, native_page + 8, native_page, true, None),
+                Some(3)
+            );
+        }
+
+        // Scratch is clipped only while owned, for its whole native page.
+        assert_eq!(prefix(scratch, 8, 0x1000, false, None), Some(8));
+        assert_eq!(prefix(scratch + 1, 8, 0x1000, false, None), Some(8));
+        assert_eq!(
+            prefix(scratch + cp::SCRATCH_SIZE as u64, 8, 0x4000, true, None),
+            Some(0)
+        );
+        assert_eq!(prefix(scratch + 0x4000, 8, 0x4000, true, None), Some(8));
+
+        // The reserved input page is clipped only while its layout is set,
+        // for the layout's own native-page extent.
+        assert_eq!(prefix(input - 3, 8, 0x4000, false, None), Some(8));
+        assert_eq!(prefix(input, 8, 0x4000, false, None), Some(8));
+        assert_eq!(prefix(input - 3, 8, 0x4000, false, Some(reserved)), Some(3));
+        assert_eq!(prefix(input, 8, 0x4000, false, Some(reserved)), Some(0));
+        assert_eq!(
+            prefix(
+                input + reserved.page_bytes as u64 - 1,
+                8,
+                0x4000,
+                false,
+                Some(reserved)
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            prefix(
+                input + reserved.page_bytes as u64,
+                8,
+                0x4000,
+                false,
+                Some(reserved)
+            ),
+            Some(8)
+        );
+
+        assert_eq!(prefix(trampoline, 0, 0x1000, false, None), Some(0));
+        // Whole effective pages: with a 64 KiB native page, a store in
+        // the same native page below an unaligned reserved base stops
+        // at that page, not at the layout's first byte.
+        let unaligned = ReservedInputLayout {
+            base: RESERVED_INPUT_BASE + 0x1000,
+            page_bytes: 0x4000,
+            abi: InputAbi::Aarch64,
+        };
+        assert_eq!(
+            prefix(input + 0x800, 8, 0x1_0000, false, Some(unaligned)),
+            Some(0)
+        );
+        // An overflowing candidate is uncertainty, never disjoint: it
+        // refuses rather than wrapping past the owned pages.
+        assert_eq!(prefix(u64::MAX - 3, 8, 0x1000, false, None), None);
+
+        // Effective-address admission: a tagged spelling that the
+        // kernel resolves onto an owned page is clipped exactly as
+        // the raw address is, on each ABI, and only the proven-safe
+        // prefix is preserved. Bit 63 is not LAM metadata, so that
+        // spelling stays disjoint.
+        let prefix_x86 = |address, length, native_page, scratch_owned, reserved_input| {
+            proc_mem_prefix_len_before_owned_pages(
+                address,
+                length,
+                native_page,
+                scratch_owned,
+                reserved_input,
+                InputAbi::X86_64,
+            )
+        };
+        assert_eq!(
+            prefix_x86(trampoline | (1 << 57), 8, 0x1000, false, None),
+            Some(0)
+        );
+        assert_eq!(
+            prefix_x86((trampoline - 3) | (1 << 57), 8, 0x1000, false, None),
+            Some(3)
+        );
+        assert_eq!(
+            prefix_x86(trampoline | (1 << 63), 8, 0x1000, false, None),
+            Some(8)
+        );
+        assert_eq!(
+            prefix(scratch | (0xab << 56), 8, 0x1000, true, None),
+            Some(0)
+        );
+        // The remaining spellings: an x86 U48 tag against scratch, a
+        // tagged spelling against the reserved input page, and an
+        // arm64 bit-55-set (kernel-half) address staying disjoint.
+        assert_eq!(
+            prefix_x86(scratch | (1 << 48), 8, 0x1000, true, None),
+            Some(0)
+        );
+        assert_eq!(
+            prefix_x86(input | (1 << 57), 8, 0x4000, false, Some(reserved)),
+            Some(0)
+        );
+        assert_eq!(prefix(scratch | (1 << 55), 8, 0x1000, true, None), Some(8));
     }
 
     /// The seccomp decision's caching, with planted status reads: under the
