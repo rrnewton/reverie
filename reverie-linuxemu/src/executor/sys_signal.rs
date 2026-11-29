@@ -2561,8 +2561,24 @@ impl ElfExecutor {
             // lifecycle, so it cannot observe a dead parent generation before
             // `record_process_exit` makes the corresponding terminal state
             // visible.
-            self.signal_registry
+            let family_exit = self
+                .signal_registry
                 .record_process_exit(self.admitted_signal_identity().process, process_status);
+            // The family ledger is the reap authority: only a waitable
+            // child exit keeps the leader's zombie credentials. An
+            // autoreaped or terminal-family exit releases them at the
+            // same transition, before any later physical publication.
+            let retain_zombie = matches!(
+                family_exit,
+                ProcessFamilyExit::Child(snapshot) if snapshot.completion.waitable
+            );
+            if !retain_zombie {
+                self.state
+                    .task_lifecycle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .release_zombie_capabilities(self.state.pid, self.process_generation);
+            }
         }
         Some(ProcessExit { status, group })
     }
@@ -2764,7 +2780,7 @@ pub(super) fn rt_sigaction(
                 .signalfd_masks
                 .iter()
                 .filter(|(_, mask)| mask.contains(signal))
-                .map(|(&fd, mask)| (fd, shared_queue_covers(&process_signals, **mask)))
+                .map(|(&fd, mask)| (fd, shared_queue_covers(&process_signals, mask.snapshot())))
                 .collect()
         } else {
             Vec::new()
@@ -3165,7 +3181,7 @@ fn own_process(
 /// Whether host descriptor `fd` is a pidfd, or anything else the host's
 /// `pidfd_send_signal` takes as one (a `/proc/<pid>` directory). The host
 /// answers signal 0, which sends nothing, with EBADF for anything else.
-fn host_pidfd(fd: RawFd) -> bool {
+pub(super) fn host_pidfd(fd: RawFd) -> bool {
     // SAFETY: signal 0 sends nothing, and the call reads no siginfo when the
     // pointer is null.
     let result = unsafe {
