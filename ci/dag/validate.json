@@ -175,6 +175,34 @@
     },
     {
       "group": "check",
+      "job": "unsafe_census",
+      "desc": "Unsafe census ratchet",
+      "description": "Runs scripts/unsafe-census.rs, which counts every lexed `unsafe` keyword token in every Cargo package of this exported tree and sorts it by what compiles it (production, test-guest, test, unreached), from the manifests and each target's module tree. Production tokens and allow(unsafe_code)/expect(unsafe_code) attributes outside tests must match scripts/unsafe-baseline.txt exactly per file, in both directions. Each package's count outside its unsafe module is a ceiling that no justification raises, so new unsafe goes into that module; every other raise needs a justify line for the review seat, and a fall must be locked in with `write`. Against the merge-base with origin/<landing branch>, a raised ceiling refuses outright and every other raise over the base baseline must carry a justify line for its new count, so a candidate that's still ahead of the landing branch can't ratchet itself by editing the baseline it carries. This node can't judge the landing branch itself, since its merge-base there is the tree it would judge; in fbsource hermit/fb-only/ci.sh runs the base comparison on the diff, a passed hermit job on the exact version is a landing requirement, and the per-diff Buck tests own exactness. A production path dependency must land on a counted package or under a declared external root, because a workspace exclude alone doesn't stop Cargo building a crate that sits in one. The step also runs the script's unit tests, compares its manifest-derived targets with `cargo metadata` for every workspace, checks with rustc's own dependency output (`cargo check`, default features, no tests) that every source file a production target compiles is one the census counts as production, and runs scripts/unsafe-census-test.sh (end-to-end twins: real tree with N>0 counted files, planted rise, unjustified write, committed hand raise against the base, a canonical self-raised package ceiling against the base, unlocked decrease, new allow(unsafe_code), fail-closed inputs).",
+      "labels": [
+        "full"
+      ],
+      "cmd": "rust-script --test scripts/unsafe-census.rs && ./scripts/unsafe-census.rs check --base auto && ./scripts/unsafe-census.rs compare-cargo-metadata && source scripts/stable-features.sh && ./scripts/unsafe-census.rs compare-dep-info --check-target reverie-liteinst/extract-harness=aarch64-unknown-linux-gnu --skip-workspace 'reverie-proc-grammar/fuzz=cargo-fuzz targets, built with nightly and libFuzzer, with no tracked lockfile' --extra-pass \".=--workspace --features ${STABLE_FEATURES_REGULAR// /,}\" --extra-pass '.=-p reverie-ptrace --lib --target aarch64-unknown-linux-gnu' && bash scripts/unsafe-census-test.sh",
+      "deps": [],
+      "env": {
+        "PKG_CONFIG_ALLOW_CROSS": "1"
+      },
+      "timeout": 1200,
+      "cpu_timeout": 800,
+      "priority": 60,
+      "hint": {
+        "resources": {
+          "cargo-build": 1
+        },
+        "est_duration_s": 150,
+        "rss_baseline_bytes": 5000000000,
+        "hard_mem_max_bytes": 7500000000,
+        "classification": "cpu-bound",
+        "preferred_inner_jobs": 1
+      },
+      "jobs_flag": ""
+    },
+    {
+      "group": "check",
       "job": "detcore_alloc_recipe_self_test",
       "desc": "Detcore TLS-cell recipe generator round trip",
       "description": "Runs scripts/detcore-alloc-recipe.py --self-test on reverie-liteinst-artifact/src/lib.rs, no ELF and no build, for both roles that read the INSTALLATION_DEPTH cell as a literal: the 241-byte fixed_patch_alloc rows and the 22-byte fixed_tls_fn_once rows. Every such row must be in the generator's canonical form. A row without the generated-row marker must be one of the role's pinned legacy rows (body and structure digest), each present once. Every row generated from a real ELF must agree with its own provenance comment: the recorded body SHA256, the recorded INSTALLATION_DEPTH cell against the encoded TLS read, and the operands and transfers of the cited masked-equal row, with the selecting GOT callee recorded whenever that digest has several structures. Controls that must be refused: hand edits of the encoded cell, an operand displacement, the recorded digest or the selecting callee; a stripped marker; a new unmarked row; a dropped legacy row of each role; and, on a synthetic ELF built from each generated row, the row derived again and, for rows with GOT operands, any GOT operand bound to another callee, including when it is the only masked-equal structure. Data and PLT operands are left to full qualification, and the node does not re-derive a row from its original image; that comparison is the review's.",

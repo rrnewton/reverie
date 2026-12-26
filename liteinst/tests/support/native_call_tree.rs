@@ -13,7 +13,9 @@ use std::collections::BTreeSet;
 
 #[path = "../../tools/rapid-profiler/tree-work/model.rs"]
 pub mod model;
-register_native_fixture!(tree_truth);
+use super::cache::truth as leaf;
+#[path = "../../tools/rapid-profiler/tree-work/truth.rs"]
+pub mod truth;
 
 pub struct Stats {
     pub counts: truth::Counts,

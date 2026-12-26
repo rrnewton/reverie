@@ -610,3 +610,15 @@ rust_binary(
     unittests = False,
     deps = _LAUNCH_DEPS + [":liteinst-launch-dev"],
 )
+
+# This package's .rs files and Cargo manifests, with its subpackages', for the
+# unsafe census's reverie:census-files (reverie/fb-only/unsafe_census).
+buck_filegroup(
+    name = "census-files",
+    srcs = {
+        "jit": "//hermetic_infra/reverie/liteinst/jit:census-files",
+    }
+    | {src: src for src in glob(["**/*.rs", "**/Cargo.toml"])},
+    target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
+    visibility = ["//hermetic_infra/reverie:"],
+)

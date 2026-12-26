@@ -10,7 +10,9 @@
 //! Every helper instruction is stepped; transient reader heads are checked
 //! against the SAME child's actual RDTSCP outputs, never normalized across children.
 use super::*;
-register_native_fixture!(reference_bytes);
+pub use super::caller_bytes;
+#[path = "../../tools/rapid-profiler/normal-work/reference_bytes.rs"]
+pub mod bytes;
 
 const CELLS_AT: usize = 128;
 const MAGIC: u64 = 0x6e72656672647931;

@@ -13,7 +13,8 @@ use std::collections::BTreeSet;
 
 #[path = "../../tools/rapid-profiler/cache-work/model.rs"]
 pub mod model;
-register_native_fixture!(cache_truth);
+#[path = "../../tools/rapid-profiler/cache-work/truth.rs"]
+pub mod truth;
 
 pub struct Stats {
     pub counts: truth::Counts,

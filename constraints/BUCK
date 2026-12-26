@@ -1,4 +1,5 @@
 load("@fbcode//hermetic_infra/reverie/constraints:liteinst-runtime-flags.bzl", "liteinst_runtime_flags_export")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
 
 oncall("hermit")
 
@@ -35,3 +36,12 @@ constraint(
 # export only in fbsource (see its comment), so this shared file
 # carries no reference to a file the open-source trees lack.
 liteinst_runtime_flags_export()
+
+# This package's .rs files and Cargo manifests, for the unsafe census's
+# reverie:census-files (fb-only/unsafe_census).
+buck_filegroup(
+    name = "census-files",
+    srcs = {src: src for src in glob(["**/*.rs", "**/Cargo.toml"])},
+    target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
+    visibility = ["//hermetic_infra/reverie:"],
+)

@@ -10,7 +10,8 @@
 //! Both target calls are fully compared. No timing or native execution claim.
 use super::*;
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
-register_native_fixture!(caller_bytes);
+#[path = "../../tools/rapid-profiler/normal-work/caller_bytes.rs"]
+pub mod caller_bytes;
 #[path = "native_normal_csv.rs"]
 pub mod csv;
 #[path = "native_normal_module.rs"]

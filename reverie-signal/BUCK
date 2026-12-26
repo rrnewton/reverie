@@ -103,3 +103,12 @@ buck_filegroup(
     name = "cargo-manifests",
     srcs = {"Cargo.toml": "Cargo.toml"},
 )
+
+# This package's .rs files and Cargo manifests, for the unsafe census's
+# reverie:census-files (fb-only/unsafe_census).
+buck_filegroup(
+    name = "census-files",
+    srcs = {src: src for src in glob(["**/*.rs", "**/Cargo.toml"])},
+    target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
+    visibility = ["//hermetic_infra/reverie:"],
+)

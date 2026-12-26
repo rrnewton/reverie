@@ -127,6 +127,45 @@ buck_export_file(
     visibility = ["//hermetic_infra/reverie/fb-only/contract_checks:"],
 )
 
+# The unsafe census (scripts/unsafe-census.rs), unchanged, for the fb-only gate
+# that builds it.
+buck_export_file(
+    name = "scripts/unsafe-census.rs",
+    visibility = ["//hermetic_infra/reverie/fb-only/unsafe_census:"],
+)
+
+# The exported tree as the unsafe census reads it: every .rs file and
+# Cargo.toml, with the baseline and the test-only list. The glob stops at
+# subpackages, so each one exports its own census-files, mapped here. The gate
+# (fb-only/unsafe_census) names a missing package whose files the baseline
+# holds or whose manifest a workspace lists; a newer one is caught by the
+# base check in hermit/fb-only/ci.sh, which reads the exported tree from
+# the checkout; Rust under fb-only/ is outside the census either way.
+buck_filegroup(
+    name = "census-files",
+    srcs = {
+        "constraints": "//hermetic_infra/reverie/constraints:census-files",
+        "experimental": "//hermetic_infra/reverie/experimental:census-files",
+        "liteinst": "//hermetic_infra/reverie/liteinst:census-files",
+        "reverie-signal": "//hermetic_infra/reverie/reverie-signal:census-files",
+        "scripts/unsafe-baseline.txt": "scripts/unsafe-baseline.txt",
+        "scripts/unsafe-scope.toml": "scripts/unsafe-scope.toml",
+        "tests": "//hermetic_infra/reverie/tests:census-files",
+    }
+    | {
+        src: src
+        for src in glob(
+            [
+                "**/*.rs",
+                "**/Cargo.toml",
+            ],
+            exclude = ["fb-only/**"],
+        )
+    },
+    target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
+    visibility = ["//hermetic_infra/reverie/fb-only/unsafe_census:"],
+)
+
 # Some tests don't work when a sanitizer is in use (i.e., with @mode/dev). This
 # makes it easy to conditionally compile them with `#[cfg(not(sanitized))]`.
 sanitized_feature = selects.apply(

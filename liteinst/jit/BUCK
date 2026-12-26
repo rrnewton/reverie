@@ -144,3 +144,12 @@ _TESTS = [f.removeprefix("tests/").removesuffix(".rs") for f in glob(["tests/*.r
     )
     for test in _TESTS
 ]
+
+# This package's .rs files and Cargo manifests, with its subpackages', for the
+# unsafe census's reverie:census-files (reverie/fb-only/unsafe_census).
+buck_filegroup(
+    name = "census-files",
+    srcs = {src: src for src in glob(["**/*.rs", "**/Cargo.toml"])},
+    target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
+    visibility = ["//hermetic_infra/reverie/liteinst:"],
+)

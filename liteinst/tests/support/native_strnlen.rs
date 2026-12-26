@@ -14,7 +14,8 @@ use iced_x86::{
     OpKind, Register,
 };
 use std::collections::{BTreeMap, BTreeSet};
-register_native_fixture!(strnlen_cases);
+#[path = "../../tools/rapid-profiler/strnlen-work/cases.rs"]
+pub mod cases;
 pub use super::selected::SEEDS;
 pub use cases::{CASES, Case};
 pub const LABEL: &str = cases::LABEL;
