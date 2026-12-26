@@ -1,5 +1,5 @@
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@fbcode//hermetic_infra/reverie/fb-only:defs.bzl", "REVERIE_ONCALL", "gated_test", "run_gated_only")
+load("@fbcode//hermetic_infra/reverie/fb-only:defs.bzl", "REVERIE_ONCALL", "gated_test", "run_gated_only", "tracing_sh_test")
 load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:custom_rule.bzl", "custom_rule")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_sh_binary", "buck_sh_test")
@@ -627,31 +627,21 @@ buck_filegroup(
     visibility = ["//hermetic_infra/reverie:"],
 )
 
-buck_sh_test(
+tracing_sh_test(
     name = "sh-test-at-random",
-    args = [],
+    slots = 8,
     test = ":at-random",
-    deps = [
-        ":at-random",
-    ],
 )
 
-buck_sh_test(
+tracing_sh_test(
     name = "sh-test-inject-then-tail-inject",
-    args = [],
     test = ":inject-then-tail-inject",
-    deps = [
-        ":inject-then-tail-inject",
-    ],
 )
 
-buck_sh_test(
+tracing_sh_test(
     name = "sh-test-parallel-tasks",
-    args = [],
+    slots = 4,
     test = ":parallel-tasks",
-    deps = [
-        ":parallel-tasks",
-    ],
 )
 
 # Run tests without any sort of syscall interception.
