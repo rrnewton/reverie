@@ -94,6 +94,7 @@ pub use memory::GuestMemoryAccess;
 pub use memory::LentOperand;
 pub use memory::LentOperandMut;
 pub use memory::MapError;
+pub use memory::ProtectError;
 pub use memory::RangeState;
 pub use memory::UserLayout;
 pub use request::SyscallRequest;

@@ -31,7 +31,8 @@
 //!   `do_mprotect_pkey(start, len, prot, -1)`: this executor's mprotect,
 //!   which makes Linux's checks in Linux's order and differs from Linux only
 //!   where reverie-kvm's README says (a `PROT_GROWSDOWN` change of the
-//!   stack, and a range with a hole, refused whole). With any other key it
+//!   stack). A range with a hole keeps the part Linux applied before it.
+//!   With any other key it
 //!   fails with EINVAL, after the checks `do_mprotect_pkey` makes first:
 //!   both `PROT_GROWSDOWN` and `PROT_GROWSUP`, or a start that is not
 //!   page-aligned (EINVAL); a zero length (0); a range that wraps (ENOMEM);
@@ -71,7 +72,7 @@ pub(super) fn pkey_free(_args: &[u64; 6]) -> i64 {
 }
 
 /// `pkey_mprotect(start, len, prot, pkey)` without protection keys.
-pub(super) fn pkey_mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> i64 {
+pub(super) fn pkey_mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> MprotectOutcome {
     // TODO-HUMAN-REVIEW(PR-1233): Review the answers of a CPU without protection keys.
     // The key is an `int`: Linux reads the register's low 32 bits.
     if args[3] as u32 as i32 == -1 {
@@ -80,18 +81,18 @@ pub(super) fn pkey_mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> i64
     let (start, len, prot) = (args[0], args[1], args[2]);
     let grows = (libc::PROT_GROWSDOWN | libc::PROT_GROWSUP) as u64;
     if prot & grows == grows || !start.is_multiple_of(PAGE_SIZE) {
-        return negative_errno(libc::EINVAL);
+        return MprotectOutcome::nothing(negative_errno(libc::EINVAL));
     }
     if len == 0 {
-        return 0;
+        return MprotectOutcome::nothing(0);
     }
     // `PAGE_ALIGN(len)` and `start + len`, both modulo 2^64.
     let end = start.wrapping_add(len.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
     if end <= start {
-        return negative_errno(libc::ENOMEM);
+        return MprotectOutcome::nothing(negative_errno(libc::ENOMEM));
     }
     // `arch_validate_prot` refuses a bit other than `PROT_READ`, `PROT_WRITE`,
     // `PROT_EXEC` and `PROT_SEM` (EINVAL), and the key, never allocated here,
     // is refused next (EINVAL): either way the call fails with EINVAL.
-    negative_errno(libc::EINVAL)
+    MprotectOutcome::nothing(negative_errno(libc::EINVAL))
 }

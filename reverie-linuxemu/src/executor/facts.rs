@@ -564,8 +564,9 @@ impl ElfExecutor {
     /// a wrong answer, since glibc's `pthread_getattr_np` ends the main
     /// thread's stack at the end of the line before `[stack]`. It is empty too
     /// once something changed that the pages do not hold: an `mprotect(2)`
-    /// this executor refuses whole where Linux applies part of it before a
-    /// hole, or a change made by a vfork child or parent that shares this
+    /// this executor refuses by name where Linux changes the mapping (a
+    /// retained shared page in a vfork child, or `PROT_EXEC` on an ordinary
+    /// shared-file page), or a change made by a vfork child or parent that shares this
     /// address space on Linux but runs on a copy of the memory here. A new
     /// image starts it again.
     ///
@@ -4351,44 +4352,118 @@ mod memory_map_tests {
     }
 
     /// Linux applies mprotect(2) one mapping at a time and keeps what it
-    /// applied when it then finds a hole: protecting the stack's top page
-    /// and the page past the top of the user address space changes the top
-    /// page, splitting the stack, and fails with ENOMEM. The executor refuses
-    /// the whole range, after it records the part in the window, so the map
-    /// is empty. It records a range that starts below the window as well,
-    /// where Linux finds the hole first and changes nothing: the stack is then
-    /// left out where Linux still shows it, which only omits.
+    /// applied when it then finds a hole, and so does the executor now:
+    /// protecting the stack's top page and the page past the top of the
+    /// user address space changes the top page, splitting the stack, and
+    /// fails with ENOMEM, with the window still listed. A range that
+    /// starts below the window finds the hole first and changes nothing,
+    /// so the stack stays as it was. Either way the map is never emptied
+    /// by a call whose effect the pages hold exactly.
     #[test]
-    fn a_partly_applied_mprotect_empties_the_map() {
+    fn a_partly_applied_mprotect_keeps_the_map_linux_lists() {
         let page = PAGE_SIZE;
-        for (name, start) in [
-            ("over the top", WINDOW.1 - page),
-            ("from below the window", WINDOW.0 - page),
+        for prot in [
+            libc::PROT_READ,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
         ] {
-            for prot in [
-                libc::PROT_READ,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            ] {
-                let directory = Directory::new();
-                let (mut executor, memory) = loaded(&directory);
-                let tid = executor.state.tid;
-                assert_eq!(
-                    change(
-                        &mut executor,
-                        &memory,
-                        libc::SYS_mprotect,
-                        [start, 2 * page, prot as u64]
-                    ),
-                    -i64::from(libc::ENOMEM),
-                    "{name}, {prot}"
-                );
-                assert_eq!(
-                    window(executor.memory_map(&memory, tid)),
-                    Ok(empty()),
-                    "{name}, {prot}"
-                );
-            }
+            let directory = Directory::new();
+            let (mut executor, memory) = loaded(&directory);
+            let tid = executor.state.tid;
+            assert_eq!(
+                change(
+                    &mut executor,
+                    &memory,
+                    libc::SYS_mprotect,
+                    [WINDOW.1 - page, 2 * page, prot as u64]
+                ),
+                -i64::from(libc::ENOMEM),
+                "over the top, {prot}"
+            );
+            assert_eq!(
+                window(executor.memory_map(&memory, tid)),
+                Ok(listed(vec![
+                    run(WINDOW.0, WINDOW.1 - page, RW, Anonymous),
+                    run(WINDOW.1 - page, WINDOW.1, prot as u32, Stack),
+                ])),
+                "over the top, {prot}"
+            );
+            let directory = Directory::new();
+            let (mut executor, memory) = loaded(&directory);
+            let tid = executor.state.tid;
+            assert_eq!(
+                change(
+                    &mut executor,
+                    &memory,
+                    libc::SYS_mprotect,
+                    [WINDOW.0 - page, 2 * page, prot as u64]
+                ),
+                -i64::from(libc::ENOMEM),
+                "from below the window, {prot}"
+            );
+            assert_eq!(
+                window(executor.memory_map(&memory, tid)),
+                Ok(stack(RW)),
+                "from below the window, {prot}"
+            );
         }
+    }
+
+    /// The charge Linux's `mprotect_fixup` moves follows the applied
+    /// prefix of a call that fails part way, outside the stack window
+    /// too, in both directions: a private page made writable before a
+    /// hole is charged (`FLAG_ACCOUNT`, smaps' `ac`), and a charged page
+    /// made read-only before one may have lost its charge
+    /// (`FLAG_ACCOUNT_UNKNOWN`). The page after the hole keeps what it
+    /// had.
+    #[test]
+    fn a_partly_applied_mprotect_charges_only_its_prefix() {
+        let directory = Directory::new();
+        let (mut executor, memory) = loaded(&directory);
+        let page = PAGE_SIZE;
+        let account = super::super::mm::FLAG_ACCOUNT;
+        let unknown = super::super::mm::FLAG_ACCOUNT_UNKNOWN;
+        let flags = |user: u64| {
+            memory
+                .declared_mapping(memory.user_range_to_guest(user, page).unwrap())
+                .map(|declared| declared.flags)
+        };
+        let private = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
+        let mapped = call(
+            &mut executor,
+            &memory,
+            libc::SYS_mmap,
+            [0, 3 * page, libc::PROT_READ as u64, private, u64::MAX, 0],
+        );
+        assert!(mapped > 0, "{mapped}");
+        let mapped = mapped as u64;
+        assert_eq!(
+            change(&mut executor, &memory, libc::SYS_munmap, [mapped + page, page, 0]),
+            0
+        );
+        // Made writable before the hole: charged; after it, untouched.
+        assert_eq!(
+            change(
+                &mut executor,
+                &memory,
+                libc::SYS_mprotect,
+                [mapped, 3 * page, u64::from(RW)]
+            ),
+            -i64::from(libc::ENOMEM)
+        );
+        assert_eq!(flags(mapped), Some(account));
+        assert_eq!(flags(mapped + 2 * page), Some(0));
+        // Made read-only before the hole: the charge may have gone back.
+        assert_eq!(
+            change(
+                &mut executor,
+                &memory,
+                libc::SYS_mprotect,
+                [mapped, 3 * page, libc::PROT_READ as u64]
+            ),
+            -i64::from(libc::ENOMEM)
+        );
+        assert_eq!(flags(mapped), Some(account | unknown));
+        assert_eq!(flags(mapped + 2 * page), Some(0));
     }
 
     /// A vfork child shares its parent's address space on Linux. The backend

@@ -1,5 +1,6 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -1982,6 +1983,63 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    /// The walk stops at the first page that refuses it, in address
+    /// order, and records a typed failure only there: a read-only
+    /// shared-file page asked for write and exec answers access denied
+    /// (Linux's EACCES), with nothing pending; private pages before an
+    /// executable shared-file page keep the new protection, and that
+    /// page's refusal is the pending failure; a hole before it is
+    /// ENOMEM, again with nothing pending.
+    #[test]
+    fn protect_stops_at_the_first_refusal_and_records_only_that_one() {
+        use crate::provider_memory::AddressSpace;
+        use crate::provider_memory::MapError;
+        use crate::provider_memory::ProtectError;
+        use crate::provider_memory::ProviderMemory;
+        let rw = (libc::PROT_READ | libc::PROT_WRITE) as u8;
+        // Access denied, on a page that is also unsupported for exec.
+        let memory = fixture(4);
+        let file = file(2);
+        memory.map_user_protection(BASE, P, rw).unwrap();
+        readonly_file_page(&memory, &file);
+        install(&memory, &file, BASE + 2 * P, 1, P);
+        assert!(matches!(
+            ProviderMemory(&memory).protect(
+                BASE,
+                3 * P,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
+            ),
+            Err(ProtectError { applied, error: MapError::AccessDenied }) if applied == P
+        ));
+        assert!(memory.entry_gate().pending_failure().is_none());
+        assert_eq!(
+            memory.declared_mapping(BASE).map(|d| d.prot),
+            Some((libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) as u8)
+        );
+        // Private before an executable shared-file page.
+        let memory = fixture(4);
+        memory.map_user_protection(BASE, P, rw).unwrap();
+        install(&memory, &file, BASE + P, 1, 0);
+        assert!(matches!(
+            ProviderMemory(&memory).protect(BASE, 2 * P, libc::PROT_READ | libc::PROT_EXEC),
+            Err(ProtectError { applied, error: MapError::Unsupported }) if applied == P
+        ));
+        assert!(memory.entry_gate().pending_failure().is_some());
+        assert_eq!(
+            memory.declared_mapping(BASE).map(|d| d.prot),
+            Some((libc::PROT_READ | libc::PROT_EXEC) as u8)
+        );
+        // A hole before that page.
+        let memory = fixture(4);
+        memory.unmap_user_range(BASE, P).unwrap();
+        install(&memory, &file, BASE + P, 1, 0);
+        assert!(matches!(
+            ProviderMemory(&memory).protect(BASE, 2 * P, libc::PROT_READ | libc::PROT_EXEC),
+            Err(ProtectError { applied: 0, error: MapError::NotMapped })
+        ));
+        assert!(memory.entry_gate().pending_failure().is_none());
     }
 
     #[test]

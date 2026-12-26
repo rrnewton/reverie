@@ -946,15 +946,15 @@ fn execute_basic_syscall_inner(
         _ if number == libc::SYS_mremap as u64 => mremap(memory, state, args),
         _ if number == libc::SYS_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            let result = mprotect(&ProviderMemory(memory), args);
-            account_protection_change(memory, result, args);
-            result
+            let outcome = mprotect(&ProviderMemory(memory), args);
+            account_protection_change(memory, outcome.applied, args);
+            outcome.result
         }
         _ if number == libc::SYS_pkey_mprotect as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
-            let result = pkey_mprotect(&ProviderMemory(memory), args);
-            account_protection_change(memory, result, args);
-            result
+            let outcome = pkey_mprotect(&ProviderMemory(memory), args);
+            account_protection_change(memory, outcome.applied, args);
+            outcome.result
         }
         _ if number == libc::SYS_pkey_alloc as u64 => {
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1514,8 +1514,10 @@ fn advised_flags(set: u16, shared: bool) -> u16 {
     if shared { set & !FLAG_MERGEABLE } else { set }
 }
 
-/// After a successful `mprotect(2)` or `pkey_mprotect(2)` (`result`, of
-/// `args`), the charge of each private page of the range, for the list of
+/// After an `mprotect(2)` or `pkey_mprotect(2)` (of `args`), the
+/// charge of each private page of the prefix it applied (`applied`,
+/// the whole aligned range on success and the part before the page
+/// that stopped it on failure), for the list of
 /// mappings (`mapping_list`), as `mprotect_fixup` (`mm/mprotect.c`) changes
 /// `VM_ACCOUNT`:
 /// - made writable: charged (`FLAG_ACCOUNT`), unless it is `MAP_NORESERVE`
@@ -1529,15 +1531,16 @@ fn advised_flags(set: u16, shared: bool) -> u16 {
 ///   (`madvise_guard_install`), so the charge stays. A file mapping never
 ///   loses it, which the list of mappings reads from the line's backing.
 ///
-/// Shared pages are never charged. The protection change was applied to the
-/// whole range or to none of it (`ProviderMemory::protect` refuses the range
-/// before it changes any page), so a success names every page it changed.
-fn account_protection_change(memory: &GuestMemory, result: i64, args: &[u64; 6]) {
-    if result != 0 {
+/// Shared pages are never charged. Linux moves the charge with each
+/// mapping it changes and keeps both where it then fails, so exactly
+/// the applied prefix is charged here, never the range the guest
+/// asked for.
+fn account_protection_change(memory: &GuestMemory, applied: u64, args: &[u64; 6]) {
+    if applied == 0 {
         return;
     }
     let writable = args[2] & libc::PROT_WRITE as u64 != 0;
-    memory.edit_user_declared(args[0], args[1], |declared, shared| {
+    memory.edit_user_declared(args[0], applied, |declared, shared| {
         let flags = declared.flags;
         let flags = if shared {
             flags

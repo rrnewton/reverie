@@ -230,13 +230,33 @@ pub enum MapError {
     /// The mapping's backing does not permit the requested access, as an
     /// `mprotect(PROT_WRITE)` of a shared mapping of a file opened read-only.
     AccessDenied,
-    /// The implementation does not support the operation on this range, and
-    /// nothing changed. The caller returns the errno its syscall uses for the
-    /// refusal.
+    /// The implementation does not support the operation on a mapping of
+    /// this range. What came before that mapping may already have changed,
+    /// as the operation's own contract says. The caller returns the errno
+    /// its syscall uses for the refusal.
     Unsupported,
     /// The operation failed after it was admitted. (The implementation's
     /// cause is not carried: no caller distinguishes causes today.)
     Failed,
+}
+
+/// Why [`AddressSpace::protect`] stopped, and how much of its range it
+/// had already applied: `applied` is the length of the prefix of
+/// `[address, address + length)` that keeps the new protection, which
+/// Linux keeps too when `mprotect(2)` fails part way. What a caller
+/// records about the change, such as the charge Linux's
+/// `mprotect_fixup` moves with the protection, belongs to exactly that
+/// prefix.
+#[derive(Debug)]
+pub struct ProtectError {
+    /// The applied prefix's length, in bytes.
+    pub applied: u64,
+    /// The first page that stopped the call, as a [`MapError`]. `Failed`
+    /// is exempt from the prefix promise: the implementation failed an
+    /// edit it had admitted, so `applied` names only the edits that
+    /// completed before it, and nothing is owed about the edit that
+    /// failed or what followed it.
+    pub error: MapError,
 }
 
 /// What [`AddressSpace::discard`], [`AddressSpace::guard_install`] or
@@ -268,17 +288,24 @@ pub trait AddressSpace {
     fn query(&self, address: u64, length: u64) -> RangeState;
 
     /// Change the protection of every page of `[address, address + length)`
-    /// to `protection` (Linux `PROT_*` bits). All or nothing: on `Err` no
-    /// protection changed. Errors, in the order checked: `Unaddressable`;
-    /// `NotMapped` when any page is unmapped; `Unsupported`; `AccessDenied`
-    /// when `PROT_WRITE` is requested on a shared file mapping whose file was
-    /// not opened for writing.
+    /// to `protection` (Linux `PROT_*` bits), as Linux's `mprotect(2)`
+    /// does (`do_mprotect_pkey`): one mapping at a time, in address order,
+    /// keeping what it applied where it then fails. An `Err` therefore
+    /// leaves every page before the one that stopped the call with the new
+    /// protection, and that page and the rest as they were. The error is
+    /// the first such page's: `Unaddressable` where no region holds it,
+    /// `NotMapped` at a hole, `AccessDenied` when `PROT_WRITE` is
+    /// requested on a shared file mapping whose file was not opened for
+    /// writing, or `Unsupported` at a mapping the implementation cannot
+    /// change. Access comes before support on one page, since Linux
+    /// answers EACCES there. The error carries the applied prefix
+    /// ([`ProtectError`]), `Failed` exempt as it says.
     fn protect(
         &self,
         address: u64,
         length: u64,
         protection: libc::c_int,
-    ) -> std::result::Result<(), MapError>;
+    ) -> std::result::Result<(), ProtectError>;
 
     /// Remove every mapping in `[address, address + length)`. Afterwards the
     /// range is unmapped: an access faults, and nothing of the removed

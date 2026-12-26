@@ -29,9 +29,9 @@
 //! And
 //! glibc's answer for the main thread's stack, computed from the listed
 //! mappings as `pthread_getattr_np` computes it from the maps file (it ends
-//! the stack at the line before `[stack]`), is Linux's answer. The list is
-//! empty after an mprotect that fails part way, which Linux applies to the
-//! mappings before the hole and the backend refuses whole, and in a vfork
+//! the stack at the line before `[stack]`), is Linux's answer. An mprotect
+//! that fails part way keeps the part Linux applied before the hole, so its
+//! list is Linux's too. The list is empty in a vfork
 //! child after its parent's sibling thread changed the parent's stack, which
 //! the child's copy lacks. A child sharing the address space (vfork, and
 //! clone or clone3 with CLONE_VM|CLONE_VFORK) that stores into the stack
@@ -547,6 +547,11 @@ fn a_kvm_guest_lists_its_stack_window_as_linux_does() {
     }
     // Asked by a sibling thread about the leader, before it changes anything.
     assert_window(SIBLING, &fact(SIBLING), &native.map(SIBLING));
+    // After an mprotect of the top page and the page past it, which keeps
+    // the top page protected where Linux applied it before failing at the
+    // hole. The fixture records no glibc answer at this point, so the
+    // window alone is compared, as the sibling's is.
+    assert_window(PARTIAL, &fact(PARTIAL), &native.map(PARTIAL));
     assert_eq!(stack_area(&fact(START)), stack(RW).mappings);
     // The guard zone ends glibc's stack: on Linux the stack then reaches
     // only down to the zone.
@@ -587,24 +592,24 @@ fn a_kvm_guest_lists_its_stack_window_as_linux_does() {
         assert_eq!(native.results[&point], (0, 0), "point {point}");
     }
 
+    // The mprotect of the top page and the page past it failed on both
+    // with ENOMEM, and the exact comparison above holds the backend to the
+    // two lines Linux lists for it, the top page protected.
+    assert_eq!(stack_area(&native.map(PARTIAL)).len(), 2);
     // Unknown: nothing is listed where the backend's pages do not hold what
-    // Linux did. An mprotect of the top page and the page past it, which
-    // fails on both with ENOMEM after Linux protected the top page (two
-    // lines); in a vfork child, around the page a sibling thread of its
+    // Linux did, in a vfork child, around the page a sibling thread of its
     // parent made executable (three lines).
-    for (point, linux_parts) in [(PARTIAL, 2), (VFORK_SEES, 3)] {
-        assert_eq!(
-            fact(point),
-            MemoryMap::new(Vec::new(), false).unwrap(),
-            "point {point}"
-        );
-        assert_eq!(
-            stack_area(&native.map(point)).len(),
-            linux_parts,
-            "point {point}: {:?}",
-            native.map(point)
-        );
-    }
+    assert_eq!(
+        fact(VFORK_SEES),
+        MemoryMap::new(Vec::new(), false).unwrap(),
+        "point {VFORK_SEES}"
+    );
+    assert_eq!(
+        stack_area(&native.map(VFORK_SEES)).len(),
+        3,
+        "point {VFORK_SEES}: {:?}",
+        native.map(VFORK_SEES)
+    );
     assert_eq!(kvm.results[&PARTIAL], (-1, libc::ENOMEM));
     assert_eq!(native.results[&PARTIAL], (-1, libc::ENOMEM));
     // The vfork child asked about itself; the posix_spawn child's image did.

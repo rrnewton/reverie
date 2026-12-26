@@ -933,8 +933,25 @@ pub(super) fn munmap_shared_file(
     Ok(0)
 }
 
+/// What an `mprotect(2)` or `pkey_mprotect(2)` answered, and the
+/// page-aligned prefix of its range that keeps the new protection:
+/// the whole aligned range on success, the part before the page that
+/// stopped it on failure (`ProtectError::applied`), and nothing where
+/// the call's own checks refused it first. Dispatch charges exactly
+/// that prefix (`account_protection_change`).
+pub(super) struct MprotectOutcome {
+    pub(super) result: i64,
+    pub(super) applied: u64,
+}
+
+impl MprotectOutcome {
+    pub(super) fn nothing(result: i64) -> Self {
+        Self { result, applied: 0 }
+    }
+}
+
 // TODO-HUMAN-REVIEW(PR-132): Review KVM mprotect user-copy enforcement.
-pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> i64 {
+pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> MprotectOutcome {
     let address = args[0];
     let requested_length = args[1];
     let grows_down = libc::PROT_GROWSDOWN as u64;
@@ -948,17 +965,17 @@ pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> i64 {
     // arch_validate_prot accepts PROT_READ, PROT_WRITE, PROT_EXEC and
     // PROT_SEM (include/linux/mman.h).
     if grows == grows_down | grows_up || !address.is_multiple_of(PAGE_SIZE) {
-        return negative_errno(libc::EINVAL);
+        return MprotectOutcome::nothing(negative_errno(libc::EINVAL));
     }
     if requested_length == 0 {
-        return 0;
+        return MprotectOutcome::nothing(0);
     }
     let length = requested_length.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
     if address.wrapping_add(length) <= address {
-        return negative_errno(libc::ENOMEM);
+        return MprotectOutcome::nothing(negative_errno(libc::ENOMEM));
     }
     if protection & !(MMAP_PROT_BITS | PROT_SEM) != 0 {
-        return negative_errno(libc::EINVAL);
+        return MprotectOutcome::nothing(negative_errno(libc::EINVAL));
     }
     if grows != 0 {
         // Linux takes the first mapping that ends above the start and begins
@@ -973,20 +990,30 @@ pub(super) fn mprotect(memory: &ProviderMemory<'_>, args: &[u64; 6]) -> i64 {
             PAGE_SIZE
         };
         let found = memory.0.user_range_reaches_mapping(address, searched);
-        return negative_errno(if found { libc::EINVAL } else { libc::ENOMEM });
+        return MprotectOutcome::nothing(negative_errno(
+            if found { libc::EINVAL } else { libc::ENOMEM },
+        ));
     }
     // PROT_SEM changes no mapping on x86-64: calc_vm_prot_bits drops it.
     let protection = protection & MMAP_PROT_BITS;
     // The protection bits were validated above, so they fit a c_int.
     match memory.protect(address, length, protection as libc::c_int) {
-        Ok(()) => 0,
-        // An executable ordinary shared-file mapping: the refusal is already
-        // recorded as the run's typed capability failure.
-        Err(MapError::Unsupported) => negative_errno(libc::EIO),
-        Err(MapError::AccessDenied) => negative_errno(libc::EACCES),
-        Err(MapError::Unaddressable | MapError::NotMapped | MapError::Failed) => {
-            negative_errno(libc::ENOMEM)
-        }
+        Ok(()) => MprotectOutcome {
+            result: 0,
+            applied: length,
+        },
+        Err(reverie::provider::ProtectError { applied, error }) => MprotectOutcome {
+            applied,
+            result: match error {
+                // An executable ordinary shared-file mapping: the refusal
+                // is already recorded as the run's typed capability failure.
+                MapError::Unsupported => negative_errno(libc::EIO),
+                MapError::AccessDenied => negative_errno(libc::EACCES),
+                MapError::Unaddressable | MapError::NotMapped | MapError::Failed => {
+                    negative_errno(libc::ENOMEM)
+                }
+            },
+        },
     }
 }
 

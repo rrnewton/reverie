@@ -24,6 +24,7 @@ pub use reverie::provider::GuestMemoryAccess;
 pub use reverie::provider::LentOperand;
 pub use reverie::provider::LentOperandMut;
 pub use reverie::provider::MapError;
+pub use reverie::provider::ProtectError;
 pub use reverie::provider::RangeState;
 pub(crate) use reverie::provider::UserLayout;
 
@@ -194,61 +195,92 @@ impl AddressSpace for ProviderMemory<'_> {
         address: u64,
         length: u64,
         protection: libc::c_int,
-    ) -> std::result::Result<(), MapError> {
-        // Linux applies mprotect(2) one mapping at a time and keeps what it
-        // applied when it then fails (ENOMEM at a hole, EACCES at a mapping it
-        // may not change), where this refuses the whole range first: on a
-        // refusal, the part the page states lack is recorded.
-        let refuse = |error| {
-            self.0.note_user_mapping_change(address, length);
-            Err(error)
+    ) -> std::result::Result<(), ProtectError> {
+        // Linux applies mprotect(2) one mapping at a time and keeps what
+        // it applied when it then fails (`do_mprotect_pkey`, mm/mprotect.c:
+        // ENOMEM at a hole, EACCES at a mapping it may not change, in address
+        // order). A range this can change whole takes the one edit below;
+        // any other range is walked a page at a time, so the part before
+        // the first page that stops the call keeps the new protection, the
+        // page states hold exactly what Linux did, and a stack window the
+        // call crosses stays known. A page is the grain Linux's checks
+        // have here: a mapping is uniform in its backing, so the first
+        // page of one this may not change is where Linux stops too.
+        if length == 0 {
+            return Ok(());
+        }
+        if let Some(physical) = self.0.user_range_to_guest(address, length)
+            && self.0.user_range_is_mapped(physical, length)
+            && self.protect_refusal(physical, length, protection).is_none()
+        {
+            return self
+                .apply_protection(address, physical, length, protection)
+                .map_err(|error| ProtectError { applied: 0, error });
+        }
+        let end = address.saturating_add(length);
+        let mut cursor = address & !(PAGE_SIZE - 1);
+        // The physically contiguous run of pages that passed and are not
+        // applied yet, with where it starts in user addresses.
+        let mut pending: Option<(u64, u64, u64)> = None;
+        // An edit that fails leaves the states lacking it and the rest,
+        // so [user, end) is recorded, and only the edits before it count
+        // as applied (`ProtectError` exempts `Failed`).
+        let flush = |pending: &mut Option<(u64, u64, u64)>| match pending.take() {
+            Some((user, physical, run)) => self
+                .apply_protection(user, physical, run, protection)
+                .map_err(|error| {
+                    self.0.note_user_mapping_change(user, end - user);
+                    ProtectError {
+                        applied: user.saturating_sub(address),
+                        error,
+                    }
+                }),
+            None => Ok(()),
         };
-        let Some(address) = self.0.user_range_to_guest(address, length) else {
-            return refuse(MapError::Unaddressable);
-        };
-        if !self.0.user_range_is_mapped(address, length) {
-            return refuse(MapError::NotMapped);
+        while cursor < end {
+            let refusal = match self.0.user_range_to_guest(cursor, PAGE_SIZE) {
+                None => Err(MapError::Unaddressable),
+                Some(physical) if !self.0.user_range_is_mapped(physical, PAGE_SIZE) => {
+                    Err(MapError::NotMapped)
+                }
+                Some(physical) => match self.protect_refusal(physical, PAGE_SIZE, protection) {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(physical),
+                },
+            };
+            match refusal {
+                Ok(physical) => match pending {
+                    Some((_, start, run)) if start + run == physical => {
+                        pending = pending.map(|(user, start, run)| (user, start, run + PAGE_SIZE));
+                    }
+                    _ => {
+                        flush(&mut pending)?;
+                        pending = Some((cursor, physical, PAGE_SIZE));
+                    }
+                },
+                Err(error) => {
+                    flush(&mut pending)?;
+                    if let MapError::Unsupported = error {
+                        // Linux would have changed this mapping and gone on,
+                        // where this refuses it by name: the page states
+                        // lack the rest, so a window it crosses is no longer
+                        // certain. A hole or an access refusal needs no such
+                        // note, since Linux stopped there too.
+                        self.0.note_user_mapping_change(cursor, end - cursor);
+                        self.capture_protect_refusal(cursor);
+                    }
+                    return Err(ProtectError {
+                        applied: cursor.saturating_sub(address).min(length),
+                        error,
+                    });
+                }
+            }
+            let Some(next) = cursor.checked_add(PAGE_SIZE) else {
+                break;
+            };
+            cursor = next;
         }
-        if self.0.shares_parent_address_space()
-            && self
-                .0
-                .range_contains_retained_shared(address, length as usize)
-        {
-            // On Linux a vfork child's mprotect changes its parent's view
-            // too; this copy cannot, so the change is refused whole, by
-            // name, a refusal the allocation owner publishes on unlock.
-            let _ = self
-                .0
-                .capture_shared_file_error(GuestMemory::vfork_shared_view_change(
-                    "mprotect in a vfork child",
-                ));
-            return refuse(MapError::Unsupported);
-        }
-        if protection & libc::PROT_EXEC != 0
-            && self.0.range_contains_shared_file(address, length as usize)
-        {
-            // A metadata-only permission upgrade cannot establish the file's
-            // mount noexec policy. Preserve the same named domain as mmap; the
-            // allocation owner publishes this cause only after it unlocks.
-            let _ = self
-                .0
-                .capture_shared_file_error(crate::Error::SharedFileCapability {
-                    operation: "mprotect",
-                    reason: "executable ordinary shared-file mappings are not implemented",
-                });
-            return refuse(MapError::Unsupported);
-        }
-        if protection & libc::PROT_WRITE != 0
-            && !self.0.file_write_permitted(address, length as usize)
-        {
-            return refuse(MapError::AccessDenied);
-        }
-        // The pages keep the protection as declared. The bits were validated
-        // by the caller, so they fit a byte.
-        match self.0.protect_user_range(address, length, protection as u8) {
-            Ok(()) => Ok(()),
-            Err(_) => refuse(MapError::Failed),
-        }
+        flush(&mut pending)
     }
 
     fn unmap(&self, address: u64, length: u64) -> std::result::Result<(), MapError> {
@@ -301,6 +333,97 @@ impl AddressSpace for ProviderMemory<'_> {
 }
 
 impl ProviderMemory<'_> {
+    /// Why [`AddressSpace::protect`] may not change the mapped physical
+    /// range `[physical, physical + length)` to `protection`, where it may
+    /// not: `Unsupported` for a retained shared page in a vfork child, whose
+    /// parent's view this copy cannot change, or for `PROT_EXEC` on an
+    /// ordinary shared-file page, whose mount noexec policy a metadata-only
+    /// upgrade cannot establish; `AccessDenied` for `PROT_WRITE` on a file
+    /// page the guest may not write. Nothing is recorded here, so a whole
+    /// range can be asked before its pages are walked: the caller records
+    /// an `Unsupported` through [`Self::capture_protect_refusal`] only
+    /// where that page is really the one that stops the call, since a hole
+    /// before it is Linux's ENOMEM, not a typed refusal of this backend.
+    fn protect_refusal(
+        &self,
+        physical: u64,
+        length: u64,
+        protection: libc::c_int,
+    ) -> Option<MapError> {
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        // Access first: Linux checks what the mapping may become before
+        // anything this backend refuses by name, so a page that is both
+        // answers EACCES.
+        if protection & libc::PROT_WRITE != 0 && !self.0.file_write_permitted(physical, length) {
+            return Some(MapError::AccessDenied);
+        }
+        if self.0.shares_parent_address_space()
+            && self.0.range_contains_retained_shared(physical, length)
+        {
+            return Some(MapError::Unsupported);
+        }
+        if protection & libc::PROT_EXEC != 0 && self.0.range_contains_shared_file(physical, length)
+        {
+            return Some(MapError::Unsupported);
+        }
+        None
+    }
+
+    /// Record the typed refusal of the page at user address `cursor` that
+    /// stopped [`AddressSpace::protect`] ([`Self::protect_refusal`]'s
+    /// `Unsupported`), in the named domain each cause already had: a vfork
+    /// child's shared view, which the allocation owner publishes on unlock,
+    /// or an executable ordinary shared-file mapping, as mmap names it.
+    fn capture_protect_refusal(&self, cursor: u64) {
+        let physical = self.0.user_range_to_guest(cursor, PAGE_SIZE);
+        let vfork = self.0.shares_parent_address_space()
+            && physical.is_some_and(|physical| {
+                self.0
+                    .range_contains_retained_shared(physical, PAGE_SIZE as usize)
+            });
+        if vfork {
+            // On Linux a vfork child's mprotect changes its parent's view
+            // too; this copy cannot, so the change is refused by name.
+            let _ = self
+                .0
+                .capture_shared_file_error(GuestMemory::vfork_shared_view_change(
+                    "mprotect in a vfork child",
+                ));
+        } else {
+            // A metadata-only permission upgrade cannot establish the
+            // file's mount noexec policy. Preserve the same named domain
+            // as mmap; the allocation owner publishes this cause only after
+            // it unlocks.
+            let _ = self
+                .0
+                .capture_shared_file_error(crate::Error::SharedFileCapability {
+                    operation: "mprotect",
+                    reason: "executable ordinary shared-file mappings are not implemented",
+                });
+        }
+    }
+
+    /// Change the checked physical range `[physical, physical + length)`,
+    /// which the user addresses from `user` name, to `protection`. A
+    /// failure leaves the page states lacking a change Linux made, so the
+    /// range is recorded as one they do not hold.
+    fn apply_protection(
+        &self,
+        user: u64,
+        physical: u64,
+        length: u64,
+        protection: libc::c_int,
+    ) -> std::result::Result<(), MapError> {
+        // The pages keep the protection as declared. The bits were
+        // validated by the caller, so they fit a byte.
+        self.0
+            .protect_user_range(physical, length, protection as u8)
+            .map_err(|_| {
+                self.0.note_user_mapping_change(user, length);
+                MapError::Failed
+            })
+    }
+
     /// Zero each run of physically contiguous pages of `pages` (ascending
     /// physical addresses) with zero_lazily, so a large run (node drops its
     /// whole 512 MiB V8 reservation) is discarded rather than written and
@@ -565,7 +688,7 @@ mod tests {
 
         assert!(matches!(
             ProviderMemory(&memory).protect(UNMAPPED, PAGE_SIZE, libc::PROT_READ),
-            Err(MapError::NotMapped)
+            Err(ProtectError { error: MapError::NotMapped, .. })
         ));
         ProviderMemory(&memory)
             .protect(RO, PAGE_SIZE, libc::PROT_READ | libc::PROT_WRITE)
@@ -828,5 +951,106 @@ mod tests {
         );
         assert!(!memory.is_guard_page(RW));
         assert!(readable(&memory, RW + PAGE_SIZE));
+    }
+
+    /// Linux applies `mprotect(2)` to the mappings before a hole and only
+    /// then fails with ENOMEM (`do_mprotect_pkey`, mm/mprotect.c), so the
+    /// part before the hole keeps the new protection and the part after it
+    /// is untouched. A hole at the start changes nothing.
+    #[test]
+    fn protect_applies_before_a_hole_and_stops_there() {
+        let memory = GuestMemory::new(RW, 6 * PAGE).unwrap();
+        let read_write = (libc::PROT_READ | libc::PROT_WRITE) as u8;
+        memory.map_user_protection(RW, 2 * PAGE_SIZE, read_write).unwrap();
+        memory
+            .map_user_protection(RW + 3 * PAGE_SIZE, PAGE_SIZE, read_write)
+            .unwrap();
+        memory.enable_user_access();
+        let view = ProviderMemory(&memory);
+        assert!(matches!(
+            view.protect(RW, 4 * PAGE_SIZE, libc::PROT_READ),
+            Err(ProtectError { applied, error: MapError::NotMapped }) if applied == 2 * PAGE_SIZE
+        ));
+        for page in [RW, RW + PAGE_SIZE] {
+            assert_eq!(
+                memory.declared_mapping(page).map(|declared| declared.prot),
+                Some(libc::PROT_READ as u8),
+                "the part before the hole"
+            );
+            assert!(!writable(&memory, page));
+        }
+        assert_eq!(
+            memory
+                .declared_mapping(RW + 3 * PAGE_SIZE)
+                .map(|declared| declared.prot),
+            Some(read_write),
+            "the part after the hole"
+        );
+        assert!(matches!(
+            view.protect(RW + 2 * PAGE_SIZE, 2 * PAGE_SIZE, libc::PROT_READ),
+            Err(ProtectError { error: MapError::NotMapped, .. })
+        ));
+        assert!(writable(&memory, RW + 3 * PAGE_SIZE));
+    }
+
+    /// A range that runs past the top of the user addresses keeps the part
+    /// Linux applied, and a hole in the stack window no longer loses the
+    /// window: the page states hold exactly what Linux did, so the window's
+    /// record stays certain and its mappings stay listed.
+    #[test]
+    fn protect_across_a_hole_keeps_the_stack_window_known() {
+        const MIB: u64 = 1024 * 1024;
+        let memory = GuestMemory::new(0, (16 * MIB) as usize).unwrap();
+        let window = memory.establish_user_stack_window(8 * MIB).unwrap();
+        memory
+            .reserve_region(8 * MIB, 8 * MIB, crate::memory::RegionKind::Stack)
+            .unwrap()
+            .commit();
+        let read_write = (libc::PROT_READ | libc::PROT_WRITE) as u8;
+        memory.map_user_protection(8 * MIB, 8 * MIB, read_write).unwrap();
+        memory.enable_user_access();
+        memory.watch_user_stack_window();
+        let view = ProviderMemory(&memory);
+        let hole = window + 4 * PAGE_SIZE;
+        view.unmap(hole, PAGE_SIZE).unwrap();
+        assert!(matches!(
+            view.protect(hole - 2 * PAGE_SIZE, 4 * PAGE_SIZE, libc::PROT_READ),
+            Err(ProtectError { error: MapError::NotMapped, .. })
+        ));
+        let pages = memory
+            .user_stack_window_pages()
+            .expect("the window stays certain");
+        let prot = |user: u64| {
+            pages
+                .iter()
+                .find(|page| page.user_address == user)
+                .and_then(|page| page.declared)
+                .map(|declared| declared.prot)
+        };
+        assert_eq!(prot(hole - 2 * PAGE_SIZE), Some(libc::PROT_READ as u8));
+        assert_eq!(prot(hole - PAGE_SIZE), Some(libc::PROT_READ as u8));
+        assert_eq!(prot(hole), None, "the hole has no page");
+        assert_eq!(prot(hole + PAGE_SIZE), Some(read_write));
+        // Past the top of the user addresses, where no region holds a page.
+        let top = crate::memory::USER_STACK_TOP;
+        assert!(matches!(
+            view.protect(
+                top - PAGE_SIZE,
+                2 * PAGE_SIZE,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
+            ),
+            Err(ProtectError { error: MapError::Unaddressable, .. })
+        ));
+        let pages = memory
+            .user_stack_window_pages()
+            .expect("the window is still certain");
+        assert_eq!(
+            pages
+                .iter()
+                .find(|page| page.user_address == top - PAGE_SIZE)
+                .and_then(|page| page.declared)
+                .map(|declared| declared.prot),
+            Some((libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) as u8)
+        );
     }
 }

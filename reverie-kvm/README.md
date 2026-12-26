@@ -876,8 +876,9 @@ part its parent's split left stays a mapping of its own in the child even once
 set back. The whole list is empty when one page of the window has a mapping
 that is not known (declared by no call, or reserved for another use, which no
 path makes today), and once something changed that the pages do not hold: an
-`mprotect(2)` range the executor refuses whole where Linux protects the
-mappings before a hole and then fails with `ENOMEM`; or, for a vfork child
+`mprotect(2)` the executor refuses by name where Linux changes the mapping
+(a retained shared page in a vfork child, or `PROT_EXEC` on an ordinary
+shared-file page); or, for a vfork child
 (`vfork(2)`, or `clone(2)` and `clone3(2)` with `CLONE_VM|CLONE_VFORK`), which
 runs on a copy of its parent's memory and shares a record with it as on Linux
 they share the address space, a change the other made, which this copy lacks.

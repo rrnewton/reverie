@@ -2855,8 +2855,9 @@ impl GuestMemory {
 
     /// Records that the guest changed something about the mappings of the
     /// user range `[address, address + length)` that the pages' states do not
-    /// hold, as when Linux applies part of a call that this backend refuses
-    /// whole. When the range overlaps the stack window, its record is no
+    /// hold, as when this backend refuses by name a mapping Linux would
+    /// have changed, or an edit it admitted fails. When the range overlaps
+    /// the stack window, its record is no
     /// longer certain ([`GuestMemory::user_stack_window_pages`]). An empty
     /// range names nothing.
     pub fn note_user_mapping_change(&self, address: u64, length: u64) {
